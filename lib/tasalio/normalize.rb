@@ -6,8 +6,9 @@ require "time"
 module Tasalio
   module Normalize
     FILTERED = "[Filtered]"
-    REDACTED = %w[password passwd pwd secret token auth api_key apikey jwt bearer session sid cookie csrf xsrf
-                  credential card cvv ssn iban].freeze
+    REDACTED = ["password", "passwd", "pwd", "secret", "token", "auth", "authorization", "api key", "apikey", "private key",
+                "jwt", "bearer", "session", "session id", "sessionid", "sid", "cookie", "set cookie", "csrf", "xsrf",
+                "credential", "credentials", "card number", "cvv", "ssn", "iban"].freeze
     BLOCKED_IDS = %w[anonymous guest distinct_id distinctid device_id deviceid user_id userid id undefined null nan none
                      true false 0 [object\ object]].freeze
     TRAIT_ALIASES = { "email" => "$email", "name" => "$name", "username" => "$username", "avatar" => "$avatar",
@@ -70,9 +71,11 @@ module Tasalio
     end
 
     def redacted?(key, extra = REDACTED)
-      k = key.downcase
-      extra.any? { |r| String === r && !r.empty? && k.include?(r.downcase) }
+      found = words(key)
+      extra.any? { |r| String === r && !(run = words(r)).empty? && found.each_cons(run.size).include?(run) }
     end
+
+    def words(key) = key.gsub(/([a-z0-9])([A-Z])|([A-Z])([A-Z][a-z])/, '\1\3 \2\4').downcase.scan(/[^\s_.-]+/)
 
     # nil when the value is not a usable id (section 4.3).
     def id(value)

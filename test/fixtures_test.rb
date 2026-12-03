@@ -29,7 +29,7 @@ class FixturesTest < Minitest::Test
         raise Timeout::Error, "unreachable"
       end
       uri = URI(url)
-      return [@config_status, {}, JSON.generate(@config)] if uri.path == "/v1/config"
+      return [@config_status, {}, JSON.generate(@config).gsub('"$lib"', '"tasalio-ruby"')] if uri.path == "/v1/config"
 
       raw = headers["Content-Encoding"] == "gzip" ? Zlib.gunzip(body) : body
       parsed = begin
@@ -180,8 +180,6 @@ class FixturesTest < Minitest::Test
       opts = { key: "tsl_sk_test", host: "https://ingest.test", flush_interval_ms: 60_000, transport: script, logger: log }
       (Hash === raw ? raw : {}).each do |k, v|
         case k
-        when "writeKey" then opts[:key] = v
-        when "shutdownTimeout" then opts[:shutdown_timeout_ms] = v
         when "hooks" then hooks(v, opts)
         when "logger", "transport" then nil
         when "onError" then opts[:on_error] = v

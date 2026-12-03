@@ -546,10 +546,11 @@ module Tasalio
       config = JSON.parse(raw)
       return unless Hash === config
 
+      minimum = config["min_sdk_version"]["tasalio-ruby"] if Hash === config["min_sdk_version"]
       if config["enabled"] == false
         @state = :inert
-      elsif config["min_sdk_version"] && Gem::Version.new(config["min_sdk_version"].to_s) > Gem::Version.new(VERSION)
-        say(:warn, "this tasalio gem (#{VERSION}) is older than the project allows (#{config["min_sdk_version"]}); upgrade it. Nothing will be sent.", :min_sdk_version)
+      elsif minimum && Gem::Version.new(minimum.to_s) > Gem::Version.new(VERSION)
+        say(:warn, "this tasalio gem (#{VERSION}) is older than the project allows (#{minimum}); upgrade it. Nothing will be sent.", :min_sdk_version)
         @state = :inert
       end
       (Hash === config["services"] ? config["services"] : {}).each do |product, on|
