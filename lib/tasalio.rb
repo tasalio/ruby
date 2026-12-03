@@ -114,24 +114,26 @@ module Tasalio
       fallback
     end
 
+    # Each integration on its own: one that cannot patch its global is skipped with a log, the rest still install.
     def install(client)
       return unless client.active?
 
-      opts = client.options
-      names = DEFAULT_INTEGRATIONS.select { |n| integration?(n) }
-      Net::HTTP.prepend(NetHTTP) if names.include?("net_http")
-      at_exit { exit_handler } if names.include?("uncaught")
-      require_relative "tasalio/sidekiq" if names.include?("sidekiq") && defined?(::Sidekiq)
-      Tasalio::Sidekiq.install if defined?(Tasalio::Sidekiq)
-      require_relative "tasalio/otel" if names.include?("otel") && defined?(::OpenTelemetry::SDK)
-      Tasalio::OTel.install(client) if defined?(Tasalio::OTel)
-      opts[:integrations].each do |integration|
-        integration.setup(client) if integration.respond_to?(:setup)
-      rescue StandardError => e
-        client.say(:warn, "integration #{integration.class} failed to set up: #{e.class}", :"integration_#{integration.class}")
+      steps = {
+        "net_http" => -> { Net::HTTP.prepend(NetHTTP) },
+        "uncaught" => -> { at_exit { exit_handler } },
+        "sidekiq" => -> { defined?(::Sidekiq) && require_relative("tasalio/sidekiq") && Tasalio::Sidekiq.install },
+        "otel" => -> { defined?(::OpenTelemetry::SDK) && require_relative("tasalio/otel") && Tasalio::OTel.install(client) }
+      }
+      steps.each { |name, step| setup(client, name, step) if integration?(name) }
+      client.options[:integrations].each do |i|
+        setup(client, i.respond_to?(:name) ? i.name : i.class, -> { i.setup(client) }) if i.respond_to?(:setup)
       end
-    rescue StandardError, FrozenError => e
-      client.say(:warn, "an integration could not be installed: #{e.class}: #{e.message}", :install)
+    end
+
+    def setup(client, name, step)
+      step.call
+    rescue StandardError, ScriptError => e
+      client.say(:warn, "the #{name} integration could not be installed: #{e.class}: #{e.message}", :"integration_#{name}")
     end
 
     # An uncaught exception reaches here as $!: report it, flush, then let the process die as it would have.
