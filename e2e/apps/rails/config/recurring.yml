@@ -1,4 +1,0 @@
-production:
-  e2e_heartbeat:
-    class: HeartbeatJob
-    schedule: every second

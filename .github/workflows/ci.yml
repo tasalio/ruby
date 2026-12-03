@@ -30,15 +30,8 @@ jobs:
         run: bundle exec rake
 
   spec:
-    name: Spec copy and e2e apps
+    name: Spec copy
     runs-on: ubuntu-latest
-    services:
-      redis:
-        image: redis:7
-        ports: ["6379:6379"]
-    env:
-      TASALIO_HOST: http://localhost:4318
-      REDIS_URL: redis://localhost:6379/0
     steps:
       - uses: actions/checkout@v5
       - uses: actions/checkout@v5
@@ -55,19 +48,55 @@ jobs:
         if: steps.spec.outcome == 'success'
         with:
           node-version: 24
-      - uses: ruby/setup-ruby@v1
-        if: steps.spec.outcome == 'success'
-        with:
-          ruby-version: "3.3"
       - name: Vendored spec is current
         if: steps.spec.outcome == 'success'
         run: .spec/bin/sync --check .
-      - name: Start the mock ingest
-        if: steps.spec.outcome == 'success'
-        run: node .spec/mock-ingest/server.mjs 4318 &
-      - name: Rails 8 app (Puma cluster, Solid Queue, Sidekiq, sidekiq-cron)
-        if: steps.spec.outcome == 'success'
-        run: e2e/apps/rails/test.sh
-      - name: Sinatra app
-        if: steps.spec.outcome == 'success'
-        run: e2e/apps/sinatra/test.sh
+
+  sdk-apps-plan:
+    runs-on: ubuntu-latest
+    env:
+      HAS_APP: ${{ secrets.TASALIO_CI_APP_KEY != '' }}
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - if: env.HAS_APP != 'true'
+        run: echo "::warning::No TASALIO_CI_APP_ID / TASALIO_CI_APP_KEY secrets, so the sdk-apps end-to-end apps did not run."
+      - if: env.HAS_APP == 'true'
+        id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.TASALIO_CI_APP_ID }}
+          private-key: ${{ secrets.TASALIO_CI_APP_KEY }}
+          repositories: sdk-apps
+          permission-contents: read
+      - if: env.HAS_APP == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { repository: tasalio/sdk-apps, token: "${{ steps.token.outputs.token }}", persist-credentials: false }
+      - id: plan
+        run: echo "matrix=$([ "$HAS_APP" = true ] && bin/plan --sdk ruby || echo '{"include":[]}')" >> "$GITHUB_OUTPUT"
+
+  sdk-apps:
+    needs: sdk-apps-plan
+    if: needs.sdk-apps-plan.outputs.matrix != '{"include":[]}'
+    name: ${{ matrix.app }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.sdk-apps-plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { path: sdk, persist-credentials: false }
+      - id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.TASALIO_CI_APP_ID }}
+          private-key: ${{ secrets.TASALIO_CI_APP_KEY }}
+          repositories: sdk-apps
+          permission-contents: read
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { repository: tasalio/sdk-apps, path: sdk-apps, token: "${{ steps.token.outputs.token }}", persist-credentials: false }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: 24 }
+      - run: sdk-apps/bin/run "$APP" --from sdk --versions min,latest
+        env: { APP: "${{ matrix.app }}" }
