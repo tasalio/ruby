@@ -1,0 +1,4 @@
+production:
+  adapter: sqlite3
+  database: storage/production.sqlite3
+  timeout: 5000
