@@ -7,9 +7,9 @@ gem "minitest"
 gem "rake"
 gem "rack"
 gem "opentelemetry-sdk"
-rails = ENV.fetch("RAILS_VERSION", "8.1")
+rails = ENV["RAILS_VERSION"].to_s.empty? ? "8.1" : ENV["RAILS_VERSION"]
 gem "rails", "~> #{rails}.0"
 gem "sqlite3", ">= 1.4"
-gem "sidekiq", ENV.fetch("SIDEKIQ_VERSION", ">= 7")
-gem "sidekiq-cron", ENV.fetch("SIDEKIQ_CRON_VERSION", ">= 1.12")
+gem "sidekiq", ENV["SIDEKIQ_VERSION"].to_s.empty? ? ">= 7" : ENV["SIDEKIQ_VERSION"]
+gem "sidekiq-cron", ENV["SIDEKIQ_CRON_VERSION"].to_s.empty? ? ">= 1.12" : ENV["SIDEKIQ_CRON_VERSION"]
 gem "warden"

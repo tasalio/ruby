@@ -56,7 +56,7 @@ Tasalio is error tracking, session replay, logs, traces, product and web analyti
 # Official Tasalio SDK for Ruby and Rails
 <!-- /tasalio:header -->
 
-Errors, events, logs, traces and heartbeats from Ruby and Rails to [Tasalio](https://tasalio.com). Ruby 3.2+, Rails 7.2 to 8.1. No runtime dependencies.
+Errors, events, logs, traces and heartbeats from Ruby and Rails to [Tasalio](https://tasalio.com). Ruby 3.2+, Rails 7.2 to 8.1, Sidekiq 7+. Nothing to install beyond Ruby's own `logger` gem.
 
 ## Rails
 
@@ -67,11 +67,11 @@ bin/rails g tasalio:install
 
 Set the project's secret key (`tsl_sk_…`) in `TASALIO_KEY`, or under `tasalio: key:` in `bin/rails credentials:edit`. That is all: with the key alone the Railtie sends
 
-- **errors** through `Rails.error` (requests, ActiveJob, Solid Queue, GoodJob, `rails runner`), once each, with the route, controller, action and user. What Rails answers with a 4xx (`rescue_responses`) is not reported.
-- **the user** from Warden and Devise on every error, event, log and span. For anything else, `Tasalio.set_user(current_user)` or `Tasalio.identify(user.id, email: user.email)`.
+- **errors** through `Rails.error` (requests, ActiveJob, Solid Queue, GoodJob, `rails runner`), ActionCable channels and failed rake tasks, once each, with the route, controller, action, user and anything you set with `Rails.error.set_context`. What Rails answers with a 4xx (`rescue_responses`) is not reported, nor an error caused by one. Your `filter_parameters` are filtered from errors, logs and spans.
+- **the user** from Warden and Devise on every error, event, log and span, as soon as the request loads it (`authenticate_user!`, `current_user`); Tasalio never queries for it. For anything else, `Tasalio.set_user(current_user)` or `Tasalio.identify(user.id, email: user.email)`.
 - **logs**: `Rails.logger` broadcasts to Tasalio as OTLP (info and above), with the request's trace, user and request id. `Rails.logger.error(exception)` is also an error.
 - **traces**: a span per request, per job, per `Net::HTTP` call, and per `sql.active_record` query (literals masked), view render and cache call.
-- **jobs**: ActiveJob carries the request's trace and identity in its own serialisation; each job runs in its own scope; a failure that escapes the job (after `retry_on`) is captured once; the sender is woken after each job.
+- **jobs**: ActiveJob carries the request's trace and identity in its own serialisation; each job runs in its own scope with its class, id, queue and attempt on errors and its span; a failure that escapes the job (after `retry_on`) is captured once; the sender is woken after each job.
 - **heartbeats** for Solid Queue recurring tasks and sidekiq-cron jobs you map to a token (below).
 
 `rails tasalio:test` sends an error, an event, a log and a span and prints what the server answered.
@@ -84,7 +84,7 @@ Map a Solid Queue recurring task key (`config/recurring.yml`) or a sidekiq-cron 
 Tasalio.init(heartbeats: { "nightly_cleanup" => ENV["TASALIO_HEARTBEAT_NIGHTLY"] })
 ```
 
-Each run sends `start`, then `ok`, or `fail` with the error. Anything else (GoodJob cron, rake, a script):
+Each run sends `start`, then `ok` (also when the block leaves with `break`, `return` or `throw`), or `fail` with the error. Pings are queued for the background thread, in order, so a job never waits on Tasalio, even when it is down. Anything else (GoodJob cron, rake, a script):
 
 ```ruby
 Tasalio.monitor("<token>") { NightlySync.run }      # start, then ok or fail; returns the block's value
@@ -93,24 +93,17 @@ Tasalio.check_in("<token>", 3)                        # an exit code; "start", "
 
 ### Hotwire, Turbo and importmap
 
-Page views, web vitals and replay come from the browser SDK. Turbo Drive navigates with `history.pushState`, which the browser SDK already follows, so no Turbo-specific code is needed. With importmap:
+Page views, web vitals and replay come from the browser SDK, not this gem. Turbo Drive navigates with `history.pushState`, which the browser SDK follows, so each Turbo visit is a page view with no Turbo-specific code. An importmap app loads it with a script tag in `app/views/layouts/application.html.erb`, served from Tasalio's own host:
 
-```ruby
-# config/importmap.rb
-pin "@tasalio/browser", to: "https://in.tasalio.com/sdk/<version>/tasalio.mjs"
+```erb
+<script src="https://in.tasalio.com/sdk/<version>/tasalio.min.js" data-key="tsl_pk_…" integrity="sha384-…" crossorigin="anonymous" async></script>
 ```
 
-```js
-// app/javascript/application.js
-import { init } from "@tasalio/browser"
-init({ key: "tsl_pk_…" }) // the public key
-```
-
-The browser SDK writes the `tsl_did` and `tsl_ses` cookies and sends `baggage` on its own requests, so a server error, log or event belongs to the same visitor and session without any code here. Call `reset()` in the browser on logout.
+Use the public key there (`tsl_pk_…`), never the secret one. The browser SDK writes the `tsl_did` and `tsl_ses` cookies and sends `baggage` on its own requests, so a server error, log or event belongs to the same visitor and session with no code here. Consent is the browser SDK's (`optIn`, `optOut`); call its `reset()` on logout.
 
 ## Sidekiq
 
-With `sidekiq` in the Gemfile, `Tasalio.init` adds a client middleware (the enqueuing scope's trace and identity go into the job hash) and a server middleware (a fresh scope per job, a CONSUMER span, each failure captured). ActiveJob jobs run through Sidekiq are left to the ActiveJob integration.
+With `sidekiq` (7+) in the Gemfile, `Tasalio.init` adds a client middleware (the enqueuing scope's trace and identity go into the job hash) and a server middleware (a fresh scope per job, a CONSUMER span, the job's class, `jid`, queue and `retry_count` on its errors, each failure captured once). Sidekiq's own `JobRetry::Handled` re-raise is not reported a second time. With `sidekiq_report_after_retries: true` only the last attempt reports. ActiveJob jobs run through Sidekiq are left to the ActiveJob integration. sidekiq-cron 1.12+ and 2.x runs send heartbeats (above).
 
 ## Sinatra and any Rack app
 
@@ -143,9 +136,9 @@ Tasalio.flush                                          # true when everything qu
 
 The full surface: `capture_exception`, `capture_message`, `track`, `identify`, `set_traits`, `unset_traits`, `set_user`, `reset`, `set_tag`, `set_tags`, `set_context`, `register`, `unregister`, `add_breadcrumb`, `with_scope`, `enter_scope`, `scope_from_request`, `check_in`, `with_heartbeat` (`monitor`), `start_span`, `logger`, `flush`, `close`. Every call is guarded: a wrong argument is a logged no-op, never an exception in your code.
 
-**Scope.** Each request and job has its own scope (user, device, session, tags, context, registered properties, breadcrumbs), kept in Fiber storage, so threads and fibers serving other requests never see it. Threads started inside a request inherit it. `set_user(nil)` clears the user only; `reset` clears the whole scope. In a backend there is no logout to do: each request starts fresh.
+**Scope.** Each request and job has its own scope (user, device, session, tags, context, registered properties, breadcrumbs), kept in Fiber storage, so threads and fibers serving other requests never see it. A thread or fiber started inside a request gets its own copy on first use, so its changes stay its own; a pool thread that outlives the request falls back to the process scope. `set_user(nil)` clears the user only. `Tasalio.reset` clears the whole scope: call it in your logout action so the rest of that request is anonymous. The next request starts fresh anyway.
 
-**Processes.** One background thread sends batches every 5 seconds or at 100 records. After a fork (Puma cluster, Unicorn, Solid Queue's supervisor) the child starts its own sender with an empty queue. On exit the SDK reports an uncaught exception, then flushes within `shutdown_timeout_ms`. In a short-lived process call `Tasalio.flush` or `Tasalio.close` yourself.
+**Processes.** One background thread sends batches every 5 seconds or at 100 records; your code never waits on the network. After a fork (Puma cluster with `preload_app!`, Unicorn, Solid Queue's supervisor, Sidekiq swarm) the child starts its own sender with an empty queue. On exit the SDK reports an uncaught exception, then flushes within `shutdown_timeout_ms`. In a short-lived or serverless process (a Lambda handler, a script) call `Tasalio.flush` before it freezes or `Tasalio.close` before it ends; both return `true` when everything was accepted and never raise.
 
 ## Options
 
@@ -167,21 +160,50 @@ Pass them to `Tasalio.init`. An option in code wins over its environment variabl
 | `max_queue_size` | | `1000` | Events go before errors |
 | `request_timeout_ms`, `shutdown_timeout_ms` | | `10000`, `2000` | |
 | `send_default_pii` | | `false` | `true` keeps `Authorization` and `Cookie` headers on errors |
-| `redacted_keys` | | `[]` | Added to the built-in list (`password`, `token`, `secret`, `auth`, `session`, `cookie`, `card` …) |
+| `redacted_keys` | | `[]` | Added to the built-in list (`password`, `token`, `secret`, `auth`, `session`, `cookie`, `card` …) and, in Rails, your `filter_parameters` (not applied to event properties) |
 | `ignore_errors` | | `[]` | Strings (substring), regexps or exception classes |
 | `before_send`, `before_track`, `before_breadcrumb`, `before_send_log`, `before_send_span` | | none | Return the record, changed or not, or `nil` to drop it |
 | `trace_propagation_targets` | | `[]` | Your hosts that receive `traceparent` and `baggage` on outgoing `Net::HTTP` calls |
 | `heartbeats` | | `{}` | Solid Queue task keys or sidekiq-cron names to heartbeat tokens |
+| `sidekiq_report_after_retries` | | `false` | `true` reports a failing Sidekiq job only on its last attempt |
 | `integrations` | | `[]` | Objects with `setup(client)` |
 | `default_integrations` | | `true` | `false` turns every default below off |
 | `disabled_integrations` | | `[]` | Names of defaults to turn off |
 | `logger` | | `Rails.logger`, else `$stderr` | Where the SDK writes its own messages |
 
-Default integrations: `net_http`, `uncaught` (at exit), `sidekiq`, `sidekiq_cron`, `otel`, and in Rails `rails` (the `Rails.error` subscriber), `active_job`, `solid_queue`, `rails_logger`, `notifications` (SQL, view and cache spans). `Tasalio::Middleware` is inserted first in the Rails middleware stack.
+Default integrations: `net_http`, `uncaught` (at exit), `rake` (failed tasks), `warden` (the user), `sidekiq`, `sidekiq_cron`, `otel`, and in Rails `rails` (the `Rails.error` subscriber), `active_job`, `action_cable`, `solid_queue`, `rails_logger`, `notifications` (SQL, view and cache spans). `Tasalio::Middleware` is inserted first in the Rails middleware stack.
 
 ## OpenTelemetry
 
 If the app already runs the OpenTelemetry SDK (`OpenTelemetry::SDK.configure` in an initializer that loads before Tasalio's), Tasalio adds a span processor to it: each span gets `user.id`, `session.id` and `device.id` and is sent to Tasalio, and errors and logs carry the OpenTelemetry trace. Tasalio's own tracer stands aside.
+
+## Troubleshooting
+
+- `TASALIO_DEBUG=1` (or `debug: true`) logs every drop with its reason, every hold and retry, and every answer from the server. Without it the SDK logs each problem once a minute at most, and never raises into your code.
+- `bin/rails tasalio:test` sends an error, an event, a log and a span and prints each answer. Outside Rails: `TASALIO_KEY=tsl_sk_… ruby -rtasalio -e 'Tasalio.init; exit Tasalio.client.self_test'`.
+- Another gem patches `Net::HTTP` with `alias_method` and the two loop: `disabled_integrations: ["net_http"]`.
+- A proxy: `HTTPS_PROXY` and `NO_PROXY` are honoured. A corporate CA: point `SSL_CERT_FILE` at its bundle. The SDK writes nothing to disk, so a read-only filesystem or a missing home directory is fine.
+
+## Overhead
+
+Measured with `ruby -Ilib bench/overhead.rb` (Ruby 3.4, one arm64 core in Docker; CI prints the same on Ruby 4.0):
+
+| | |
+|---|---|
+| A request through `Tasalio::Middleware` (scope, server span) | 11 µs added |
+| The same request with one `track` and one log line | 28 µs added |
+| A log line while the ingest is down and the queue is full | 4 µs |
+| Memory held by a full queue (1,000 each of 1 KB logs, events and spans) | 3.7 MB; capped at 16 MB of records in any case |
+| CPU from `track` to a gzipped POST, per 1,000 events | 13 ms: serialising on the calling thread, gzip and the POST on the background thread |
+
+Tests inject every failure we know into a local ingest (down, 10 s slow, 500, 429, 413, connection reset, garbage): the app's status codes do not change, the added latency stays under 5 ms a request, heartbeat pings return at once, and `close` returns within its budget.
+
+## Support and stability
+
+- **Ruby** 3.2 to 4.0 (`Fiber[]` storage needs 3.2). A new Ruby is supported on release; one is dropped only in a minor release, six months after it leaves upstream support.
+- **Rails** 7.2, 8.0 and 8.1 (the executor's error reporting needs 7.1+). **Sidekiq** 7 and 8, **sidekiq-cron** 1.12+ and 2.x.
+- CI runs every Ruby against every Rails, the oldest Sidekiq and sidekiq-cron, and Windows.
+- **Versioning:** 0.x until 1.0; then the public API (the `Tasalio.*` calls, `Tasalio::Middleware`, `Tasalio::Logger` and the options above) changes only in a major version. Everything else is internal. Deprecations warn once at init and go in the next major.
 
 ## For coding agents
 

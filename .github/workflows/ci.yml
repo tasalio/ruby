@@ -11,23 +11,41 @@ permissions:
 
 jobs:
   test:
-    name: Ruby ${{ matrix.ruby }}, Rails ${{ matrix.rails }}
+    name: Ruby ${{ matrix.ruby }}, Rails ${{ matrix.rails }}${{ matrix.sidekiq && ', Sidekiq 7, sidekiq-cron 1' || '' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        ruby: ["3.2", "3.3", "3.4"]
+        ruby: ["3.2", "3.3", "3.4", "4.0"]
         rails: ["7.2", "8.0", "8.1"]
+        include:
+          - { ruby: "3.2", rails: "7.2", sidekiq: "~> 7.0", sidekiq_cron: "~> 1.12" }
     env:
       RAILS_VERSION: ${{ matrix.rails }}
+      SIDEKIQ_VERSION: ${{ matrix.sidekiq }}
+      SIDEKIQ_CRON_VERSION: ${{ matrix.sidekiq_cron }}
     steps:
       - uses: actions/checkout@v5
       - uses: ruby/setup-ruby@v1
         with:
           ruby-version: ${{ matrix.ruby }}
           bundler-cache: true
-      - name: Unit tests, spec fixtures, Rails, Sidekiq and OpenTelemetry
+      - name: Unit, spec fixtures, Rails, Sidekiq, OpenTelemetry, fault injection, fork and exit
         run: bundle exec rake
+      - name: Overhead
+        if: matrix.ruby == '4.0' && matrix.rails == '8.1'
+        run: bundle exec ruby -Ilib bench/overhead.rb
+
+  windows:
+    name: Windows, Ruby 3.4
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+          bundler-cache: true
+      - run: bundle exec rake
 
   spec:
     name: Spec copy
