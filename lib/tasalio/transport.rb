@@ -13,13 +13,28 @@ module Tasalio
     GOVERNS = { "/v1/batch" => %w[event identify], "/v1/errors" => %w[error] }.freeze
     MAX_ITEMS = { "/v1/batch" => 1000, "/v1/errors" => 50, "/v1/logs" => 1000, "/v1/traces" => 1000 }.freeze
     MAX_BYTES = 5_242_880
+    MAX_QUEUE_BYTES = 16_777_216
+    CORE = %i[event identify error].freeze
+    CATEGORIES = %w[event identify error log span].freeze
     USER_AGENT = "tasalio-ruby/#{VERSION}".freeze
     SIX_HOURS = 21_600
     MAX_ATTEMPTS = 10
     MONTHLY = %w[monthly_cap_exceeded monthly_error_cap_exceeded project_monthly_cap_exceeded
                  project_monthly_error_cap_exceeded].freeze
 
-    Item = Struct.new(:category, :data, :attempts, :next_at)
+    # data is the record's JSON, serialised once at push; for a check_in it is { "path", "body" }.
+    # A plain object, so queue arithmetic is by identity: two identical records are still two.
+    class Item
+      attr_accessor :category, :data, :attempts, :next_at, :bytes
+
+      def initialize(category, data, bytes)
+        @category = category
+        @data = data
+        @bytes = bytes
+        @attempts = 0
+        @next_at = 0.0
+      end
+    end
 
     attr_reader :responses
 
@@ -98,7 +113,9 @@ module Tasalio
 
     def reset
       @pid = Process.pid
-      @queue = []
+      @queues = Hash.new { |h, category| h[category] = [] } # one per category: the oldest of each is first
+      @size = 0
+      @bytes = 0
       @holds = {}
       @strikes = Hash.new(0)
       @reports = Hash.new(0)
@@ -113,30 +130,36 @@ module Tasalio
       reset if Process.pid != @pid
     end
 
+    # true when queued. A record that cannot be serialised costs only itself.
     def push(category, data)
       after_fork
-      core = !%i[log span].include?(category)
+      json = category == :check_in ? data : JSON.generate(data)
+      bytes = category == :check_in ? 0 : json.bytesize
+      return count("invalid", category) && false if bytes > MAX_BYTES
+
       @lock.synchronize do
-        if core ? @queue.count { |i| !%i[log span].include?(i.category) } >= @opts[:max_queue_size] : @queue.count { |i| i.category == category } >= @opts[:max_queue_size]
-          victim = if core
-                     @queue.find { |i| %i[event identify].include?(i.category) } || @queue.find { |i| i.category == :error }
-                   else
-                     @queue.find { |i| i.category == category }
-                   end
-          if victim
-            @queue.delete(victim)
-            count("queue_overflow", victim.category)
-          end
+        while (over = full?(category, bytes)) && (victim = victim_for(category, over))
+          take([victim], "queue_overflow")
         end
-        @queue << Item.new(category, data, 0, 0.0)
-        @cv.signal if @queue.size >= @opts[:flush_at]
+        return count("queue_overflow", category) && false if full?(category, bytes)
+
+        @queues[category] << Item.new(category, json, bytes)
+        @size += 1
+        @bytes += bytes
+        @cv.signal if @size >= @opts[:flush_at]
       end
       start
+      true
+    rescue StandardError, SystemStackError => e
+      @client.debug("dropped a #{category} that is not valid JSON: #{e.class}")
+      count("invalid", category)
+      false
     end
 
     def count(reason, category, quantity = 1)
-      @reports[[reason, category.to_s]] += quantity
+      @reports[[reason, category.to_s]] += quantity if CATEGORIES.include?(category.to_s)
       @client.debug("dropped #{quantity} #{category} (#{reason})")
+      true
     end
 
     def kick
@@ -151,12 +174,12 @@ module Tasalio
       deadline = now + timeout
       @send_lock.synchronize do
         @deadline = deadline
-        targets = @lock.synchronize { @queue.dup }
+        targets = @lock.synchronize { queued }
         ok = true
         loop do
           break if @stopped
 
-          pending = @lock.synchronize { targets & @queue }
+          pending = @lock.synchronize { targets & queued }
           break if pending.empty?
 
           t = now
@@ -168,12 +191,14 @@ module Tasalio
             sleep(wake - t)
             next
           end
+          pings, ready = ready.partition { |i| i.category == :check_in }
+          pings.each { |i| ok = false unless ping(i) }
           ready.group_by { |i| ENDPOINTS[i.category] }.each do |endpoint, items|
             items.each_slice(MAX_ITEMS[endpoint]) { |chunk| ok = false if deliver(endpoint, chunk) == false }
           end
         end
         send_report unless @stopped
-        ok && !@stopped && (@lock.synchronize { targets & @queue }).empty?
+        ok && !@stopped && (@lock.synchronize { targets & queued }).empty?
       end
     end
 
@@ -183,8 +208,7 @@ module Tasalio
 
         ok = flush(timeout)
         @lock.synchronize do
-          @queue.group_by(&:category).each { |cat, items| count("send_error", cat, items.size) }
-          @queue.clear
+          take(queued, "send_error")
           @cv.signal
         end
         @closed = ok
@@ -230,30 +254,32 @@ module Tasalio
         begin
           flush(@opts[:shutdown_timeout_ms] / 1000.0)
         rescue StandardError => e
-          @client.say(:warn, "the background send failed: #{e.class}: #{e.message}", :sender)
+          @client.say(:warn, "the background send failed: #{e.class}: #{Tasalio::Errors.message(e)}", :sender)
         end
       end
     end
 
     def body_for(endpoint, chunk, report)
+      list = ->(items) { "[#{items.map(&:data).join(",")}]" }
       body = case endpoint
              when "/v1/batch"
-               { "batch" => chunk.select { |i| i.category == :event }.map(&:data),
-                 "identify" => chunk.select { |i| i.category == :identify }.map(&:data) }
-             when "/v1/errors" then { "errors" => chunk.map(&:data) }
+               %({"batch":#{list.call(chunk.select { |i| i.category == :event })},"identify":#{list.call(chunk.select { |i| i.category == :identify })}})
+             when "/v1/errors" then %({"errors":#{list.call(chunk)}})
              when "/v1/logs"
-               { "resourceLogs" => [{ "resource" => @client.resource, "scopeLogs" => [{ "scope" => @client.otel_scope, "logRecords" => chunk.map(&:data) }] }] }
+               %({"resourceLogs":[{"resource":#{JSON.generate(@client.resource)},"scopeLogs":[{"scope":#{JSON.generate(@client.otel_scope)},"logRecords":#{list.call(chunk)}}]}]})
              else
-               { "resourceSpans" => [{ "resource" => @client.resource, "scopeSpans" => [{ "scope" => @client.otel_scope, "spans" => chunk.map(&:data) }] }] }
+               %({"resourceSpans":[{"resource":#{JSON.generate(@client.resource)},"scopeSpans":[{"scope":#{JSON.generate(@client.otel_scope)},"spans":#{list.call(chunk)}}]}]})
              end
-      body["client_report"] = { "discarded" => report.map { |(r, c), q| { "reason" => r, "category" => c, "quantity" => q } } } unless report.empty?
-      body
+      return body if report.empty?
+
+      discarded = report.map { |(r, c), q| { "reason" => r, "category" => c, "quantity" => q } }
+      "#{body.chomp("}")},\"client_report\":#{JSON.generate("discarded" => discarded)}}"
     end
 
     # false when a record was refused for good; nil when some are kept for later.
     def deliver(endpoint, chunk, gzip: @gzip)
       report = GOVERNS.key?(endpoint) ? @reports.dup : {}
-      json = JSON.generate(body_for(endpoint, chunk, report))
+      json = body_for(endpoint, chunk, report)
       return split(endpoint, chunk) if json.bytesize > MAX_BYTES
 
       status, headers, raw = post(endpoint, json, gzip)
@@ -277,6 +303,7 @@ module Tasalio
         d[:categories].each do |cat|
           @strikes[cat] += 1
           @holds[cat] = now + (d[:wait] || backoff(@strikes[cat]))
+          @client.debug("holding #{cat} records for #{(@holds[cat] - now).round}s (429 #{d[:code]})")
         end
         @client.say(:warn, "Tasalio's monthly cap is reached; sending resumes when it is raised or resets", :billing) if d[:billing]
         nil
@@ -288,10 +315,7 @@ module Tasalio
         deliver(endpoint, chunk, gzip: false)
       when :shutdown
         @stopped = true
-        @lock.synchronize do
-          @queue.group_by(&:category).each { |cat, items| count("send_error", cat, items.size) }
-          @queue.clear
-        end
+        @lock.synchronize { take(queued, "send_error") }
         @client.say(:error, "#{endpoint} answered #{status} #{d[:code]}; Tasalio stopped sending. Check the key and host.", :shutdown)
         false
       end
@@ -310,7 +334,7 @@ module Tasalio
       end
       request("POST", endpoint, headers, body, @deadline)
     rescue StandardError, Timeout::Error => e
-      @client.debug("#{endpoint} failed: #{e.class}: #{e.message}")
+      @client.debug("#{endpoint} failed: #{e.class}: #{Tasalio::Errors.message(e)}")
       [0, {}, ""]
     end
 
@@ -348,6 +372,7 @@ module Tasalio
           i.next_at = t + [wait || 0, backoff(i.attempts)].max
         end
       end
+      @client.debug("#{chunk.size} #{chunk.first&.category} record(s) will be retried, attempt #{chunk.first&.attempts}")
       nil
     end
 
@@ -362,7 +387,51 @@ module Tasalio
     end
 
     def resolve(items)
-      @lock.synchronize { @queue -= items }
+      @lock.synchronize { take(items) }
+    end
+
+    # Under @lock.
+    def queued = @queues.values.flatten
+
+    # Under @lock. With a reason, each removed record is counted as dropped.
+    def take(items, reason = nil)
+      items.group_by(&:category).each do |category, list|
+        count(reason, category, list.size) if reason
+        q = @queues[category]
+        q.first.equal?(list[0]) && list.size == 1 ? q.shift : @queues[category] = q - list
+        @size -= list.size
+        @bytes -= list.sum(&:bytes)
+      end
+    end
+
+    # :count when the record's class is at max_queue_size, :bytes when the queue would pass MAX_QUEUE_BYTES.
+    def full?(category, bytes)
+      max = @opts[:max_queue_size]
+      return :count if (CORE.include?(category) ? CORE.sum { |c| @queues[c].size } : @queues[category].size) >= max
+
+      :bytes if @bytes + bytes > MAX_QUEUE_BYTES
+    end
+
+    # The oldest event goes first and errors only after events (section 16.1); bytes may also come from logs and spans.
+    def victim_for(category, over)
+      order = CORE.include?(category) ? [%i[event identify], [:error]] : [[category]]
+      order += [[:log], [:span], %i[event identify]] if over == :bytes
+      order.flatten.each { |c| return @queues[c].first unless @queues[c].empty? }
+      nil
+    end
+
+    # A heartbeat ping goes once, in order, and is never retried (section 11).
+    def ping(item)
+      status, = request("POST", item.data["path"], { "Content-Type" => "text/plain" }, item.data["body"], @deadline)
+      return true if (200..299).cover?(status)
+
+      @client.say(:warn, "the heartbeat ping answered #{status}#{"; check the heartbeat's token" if status == 404}", :check_in)
+      false
+    rescue StandardError, Timeout::Error => e
+      @client.say(:warn, "the heartbeat ping failed: #{e.class}", :check_in)
+      false
+    ensure
+      resolve([item])
     end
 
     def commit(report)
@@ -376,7 +445,7 @@ module Tasalio
       return if @reports.empty? || held?("event", now)
 
       report = @reports.dup
-      status, = post("/v1/batch", JSON.generate(body_for("/v1/batch", [], report)), @gzip)
+      status, = post("/v1/batch", body_for("/v1/batch", [], report), @gzip)
       commit(report) if (200..299).cover?(status)
     end
 

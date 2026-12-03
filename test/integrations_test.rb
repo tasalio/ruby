@@ -61,6 +61,7 @@ class IntegrationsTest < Minitest::Test
     Tasalio.scheduled("nightly") { Tasalio::Sidekiq::ClientMiddleware.new.call(HardWorker, job, "default", nil) { nil } }
     assert_equal "nightly", job.dig("tasalio", "heartbeat")
     assert_equal 7, Tasalio::Sidekiq::ServerMiddleware.new.call(HardWorker.new, job, "default") { 7 }
+    assert Tasalio.flush
     assert_equal ["/v1/check-ins/tok-nightly/start", "/v1/check-ins/tok-nightly"], RECORDER.check_ins.map { |p| p.split("?").first }
     assert_includes Sidekiq::Cron::Job.ancestors, Tasalio::Sidekiq::CronJob
   end

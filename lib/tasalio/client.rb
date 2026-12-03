@@ -15,7 +15,7 @@ module Tasalio
       send_default_pii: false, redacted_keys: [], ignore_errors: [],
       before_send: nil, before_track: nil, before_breadcrumb: nil, before_send_log: nil, before_send_span: nil,
       integrations: [], default_integrations: true, disabled_integrations: [], trace_propagation_targets: [],
-      logger: nil, heartbeats: {}, initial_scope: nil, transport: nil
+      logger: nil, heartbeats: {}, initial_scope: nil, transport: nil, sidekiq_report_after_retries: false
     }.freeze
     ENV_NAMES = { key: "TASALIO_KEY", host: "TASALIO_HOST", enabled: "TASALIO_ENABLED", debug: "TASALIO_DEBUG",
                   release: "TASALIO_RELEASE", environment: "TASALIO_ENVIRONMENT", service: "TASALIO_SERVICE",
@@ -27,26 +27,30 @@ module Tasalio
              "Script error.", "Non-Error promise rejection captured", "Non-Error exception captured"].freeze
     MAX_SPANS = 1000
     DEDUPE_WINDOW = 2.0
+    PLAIN = [String, Symbol, Numeric, TrueClass, FalseClass, NilClass, Hash, Array].freeze
 
-    attr_reader :options, :transport, :logger, :initial_tags, :initial_context, :redact, :root
+    # redact filters errors, logs and spans; event_redact filters event properties (Rails filter_parameters stay out).
+    attr_reader :options, :transport, :logger, :initial_tags, :initial_context, :redact, :event_redact, :root
 
     def initialize(options = nil, defaults = {})
       @seen = ObjectSpace::WeakMap.new
       @said = {}
       @dedupe = {}
+      @lock = Mutex.new
       @spans = Hash.new(0)
       @scope_key = :"tasalio_scope_#{object_id}"
       @span_key = :"tasalio_span_#{object_id}"
       @options = { logger: Hash === options ? options[:logger] || options["logger"] : nil }
       @options = parse(options, defaults)
-      @redact = Normalize::REDACTED + @options[:redacted_keys].select { |k| String === k || Symbol === k }.map(&:to_s)
+      @event_redact = Normalize::REDACTED + @options[:redacted_keys].select { |k| String === k || Symbol === k }.map(&:to_s)
+      @redact = @event_redact.dup
       @root = Scope.new(self)
       seed(@options[:initial_scope])
       @logger = Tasalio::Logger.new(self)
       @state = start
     rescue StandardError, SystemStackError => e
       @state = :inert
-      say(:error, "Tasalio could not start: #{e.class}: #{e.message}", :init)
+      say(:error, "Tasalio could not start: #{e.class}: #{Tasalio::Errors.message(e)}", :init)
     end
 
     def active?
@@ -92,18 +96,18 @@ module Tasalio
         next refuse(:event, "track ignored an invalid user_id") if user == false || device == false
 
         context = lib_context(scope)
-        payload = scope.registered.merge(Normalize.copy(Hash === properties ? properties : {}, redact: @redact) || {})
+        payload = scope.registered.merge(Normalize.copy(Hash === properties ? properties : {}, redact: @event_redact) || {})
         payload = payload.first(255 - context.size).to_h if payload.size + context.size > 255
         event = { "name" => name.to_s, "event_id" => SecureRandom.uuid, "timestamp" => now, "user_id" => user,
                   "device_id" => device, "session_id" => session, "payload" => payload, "context" => context }.compact
         event = hook(:before_track, event, :event) or next
-        next drop(:invalid, :event) unless serialisable?(event)
 
         unit = event["user_id"] || event["device_id"]
         rate = @options[:event_sample_rate]
         next drop(:sample_rate, :event) if (unit ? Normalize.fnv(unit) : rand) >= rate
 
         @transport.push(:event, event)
+        nil
       end
     end
 
@@ -127,7 +131,7 @@ module Tasalio
         next unless active?
 
         scope = current
-        next say(:warn, "set_traits needs a user: call identify or set_user first", :set_traits) unless (user = user_of(scope))
+        next say(:warn, "set_traits needs a user: call identify or set_user first", :set_traits) unless (user = scope.user_id)
 
         send_traits(user, scope.device_id, set, set_once, nil)
       end
@@ -138,7 +142,7 @@ module Tasalio
         next unless active?
 
         scope = current
-        next say(:warn, "unset_traits needs a user: call identify or set_user first", :set_traits) unless (user = user_of(scope))
+        next say(:warn, "unset_traits needs a user: call identify or set_user first", :set_traits) unless (user = scope.user_id)
 
         send_traits(user, scope.device_id, nil, nil, Array(keys))
       end
@@ -168,18 +172,13 @@ module Tasalio
       next_scope = guard(:with_scope) { Scope === scope ? scope : current.fork }
       return yield if next_scope.nil?
 
-      previous = Fiber[@scope_key]
-      Fiber[@scope_key] = next_scope
-      begin
-        yield next_scope
-      ensure
-        Fiber[@scope_key] = previous
-      end
+      within(next_scope) { yield next_scope }
     end
 
-    # Makes the scope current for the rest of this fiber (and the threads and fibers it starts).
+    # Makes the scope current for the rest of this fiber; threads and fibers it starts get a copy.
     def enter_scope(scope = nil, *)
-      guard(:enter_scope) { Fiber[@scope_key] = Scope === scope ? scope : @root.fresh }
+      guard(:enter_scope) { Fiber[@scope_key] = [Fiber.current, Scope === scope ? scope : @root.fresh] }
+      nil
     end
 
     # A fresh scope for one request: a Rack env, a request object (#env), or { headers: { ... } }.
@@ -208,9 +207,10 @@ module Tasalio
       end
     end
 
+    # Queues the ping for the background sender (section 11): the job never waits on the network. true when queued.
     def check_in(token = nil, status = nil, options = nil, *)
       guard(:check_in, false) do
-        next false unless @transport
+        next false unless active?
         next say(:warn, "check_in needs the heartbeat's token", :check_in) || false unless String === token && !token.empty?
 
         signal = case status
@@ -225,28 +225,28 @@ module Tasalio
         path << "/#{signal}" if signal
         path << "?rid=#{URI.encode_www_form_component(opts["run_id"].to_s)}" if opts["run_id"]
         body = opts["body"] && Normalize.text(opts["body"], 10_000)
-        status, = @transport.request("POST", path, { "Content-Type" => "text/plain" }, body)
-        next true if (200..299).cover?(status)
-
-        say(:warn, "the heartbeat ping answered #{status}", :check_in)
-        false
-      rescue StandardError, Timeout::Error => e
-        say(:warn, "the heartbeat ping failed: #{e.class}", :check_in)
-        false
+        @transport.push(:check_in, { "path" => path, "body" => body })
+        @transport.kick
+        true
       end
     end
 
+    # ok also when the block leaves early with break, next, return or throw.
     def with_heartbeat(token = nil, *)
       return nil unless block_given?
 
       run = SecureRandom.uuid
+      failed = false
       check_in(token, :start, run_id: run)
-      result = yield
-      check_in(token, :ok, run_id: run)
-      result
-    rescue Exception => e # rubocop:disable Lint/RescueException
-      check_in(token, :fail, run_id: run, body: "#{e.class}: #{Errors.message(e)}") if run
-      raise
+      begin
+        yield
+      rescue Exception => e # rubocop:disable Lint/RescueException
+        failed = true
+        check_in(token, :fail, run_id: run, body: "#{e.class}: #{Errors.message(e)}")
+        raise
+      ensure
+        check_in(token, :ok, run_id: run) unless failed
+      end
     end
     alias monitor with_heartbeat
 
@@ -280,11 +280,8 @@ module Tasalio
       return yield unless scope
 
       span = guard(:request) { server_span(scope, env) }
-      previous = [Fiber[@scope_key], Fiber[@span_key]]
-      Fiber[@scope_key] = scope
-      Fiber[@span_key] = span
       status = 500
-      begin
+      within(scope, span) do
         response = yield
         status = response[0].to_i if Array === response
         if status >= 500 && (error = env["sinatra.error"] || env["rack.exception"])
@@ -298,38 +295,42 @@ module Tasalio
         raise
       ensure
         guard(:request) { end_server_span(span, env, status) } if span
-        Fiber[@scope_key], Fiber[@span_key] = previous
+        scope.ended = true
       end
     end
 
-    def job(name, system, queue, meta)
+    # One job run. context names the job (class, id, queue, attempt) on its errors and span. quiet: a failure that
+    # will be retried is not reported (Sidekiq's report_after_retries).
+    def job(name, system, queue, meta, context = {}, quiet: false)
       meta = Hash === meta ? meta : nil
       scope = guard(:job) do
-        next current.fork unless meta
-
-        s = @root.fresh
-        parent(s, meta["traceparent"])
-        s.user_id = Normalize.id(meta["user_id"])
-        s.device_id = Normalize.id(meta["device_id"])
-        s.session_id = Normalize.id(meta["session_id"])
+        s = (meta || current.equal?(@root)) ? @root.fresh : current.fork
+        if meta
+          parent(s, meta["traceparent"])
+          s.user_id = Normalize.id(meta["user_id"])
+          s.device_id = Normalize.id(meta["device_id"])
+          s.session_id = Normalize.id(meta["session_id"])
+        end
+        s.set_context("job", context) unless context.empty?
         s
       end
       return yield unless scope
 
-      span = guard(:job) { job_span(scope, name, system, queue) if traced? }
+      span = guard(:job) { job_span(scope, name, system, queue, context["id"]) if traced? }
       heartbeat = meta && @options[:heartbeats][meta["heartbeat"].to_s]
-      previous = [Fiber[@scope_key], Fiber[@span_key]]
-      Fiber[@scope_key] = scope
-      Fiber[@span_key] = span
-      begin
+      within(scope, span) do
         heartbeat ? with_heartbeat(heartbeat) { yield } : yield
       rescue Exception => e # rubocop:disable Lint/RescueException
         span&.error!(e.class.name)
-        capture(e, nil, "mechanism" => { "type" => "job", "handled" => false }) unless e.is_a?(SignalException) || e.is_a?(SystemExit)
+        if quiet
+          @seen[e] = true
+        elsif !e.is_a?(SignalException) && !e.is_a?(SystemExit)
+          capture(e, nil, "mechanism" => { "type" => "job", "handled" => false })
+        end
         raise
       ensure
         span&.finish
-        Fiber[@scope_key], Fiber[@span_key] = previous
+        scope.ended = true
         @transport&.kick
       end
     end
@@ -341,7 +342,7 @@ module Tasalio
 
         scope = current
         trace, span = ids(scope)
-        meta = { "user_id" => user_of(scope), "device_id" => scope.device_id, "session_id" => scope.session_id,
+        meta = { "user_id" => scope.user_id, "device_id" => scope.device_id, "session_id" => scope.session_id,
                  "heartbeat" => Fiber[:tasalio_heartbeat] }
         meta["traceparent"] = "00-#{trace}-#{span || SecureRandom.hex(8)}-#{sampled?(scope) ? "01" : "00"}" if trace
         meta.compact
@@ -349,11 +350,12 @@ module Tasalio
     end
 
     def outgoing(req, http)
-      host = http.address.to_s
-      url = "#{http.use_ssl? ? "https" : "http"}://#{host}#{[80, 443].include?(http.port) ? "" : ":#{http.port}"}#{req.path.to_s.split("?").first}"
-      target = targeted?(host, url)
       span = nil
       guard(:outgoing) do
+        host = Normalize.text(http.address, 255)
+        path = Normalize.text(req.path.to_s.split("?").first, 2048)
+        url = "#{http.use_ssl? ? "https" : "http"}://#{host}#{[80, 443].include?(http.port) ? "" : ":#{http.port}"}#{path}"
+        target = targeted?(host, url)
         span = child_span(req.method.to_s, "kind" => :client, "attributes" => { "http.request.method" => req.method.to_s, "url.full" => url, "server.address" => host }) if traced?
         if target
           scope = current
@@ -376,10 +378,16 @@ module Tasalio
       span&.finish
     end
 
+    # Whether a notification would become a span: checked before any work on its payload.
+    def sampled_span?
+      traced? && current_span&.sampled
+    end
+
     # An ActiveSupport notification turned into a finished span under the current one.
     def notification_span(name, kind, started_ns, attributes)
-      return unless traced? && (parent = current_span) && parent.sampled
+      return unless sampled_span?
 
+      parent = current_span
       span = Span.new(self, name, kind: kind, trace_id: parent.trace_id, parent_id: parent.span_id, attributes: attributes)
       span.instance_variable_set(:@start, started_ns)
       span.finish
@@ -391,7 +399,7 @@ module Tasalio
       return unless traced?
 
       scope = current
-      push_span(span.to_otlp({ "user.id" => user_of(scope), "session.id" => scope.session_id, "device.id" => scope.device_id }))
+      push_span(span.to_otlp({ "user.id" => scope.user_id, "session.id" => scope.session_id, "device.id" => scope.device_id }))
     end
 
     def push_span(data)
@@ -420,7 +428,7 @@ module Tasalio
       trace, span = ids(scope)
       attrs = Normalize.copy(attrs, redact: @redact, depth: 3, bytes: 4096) || {}
       attrs.merge!("exception.type" => exception.class.name, "exception.message" => Errors.message(exception)) if exception
-      attrs.merge!({ "user.id" => user_of(scope), "session.id" => scope.session_id, "device.id" => scope.device_id,
+      attrs.merge!({ "user.id" => scope.user_id, "session.id" => scope.session_id, "device.id" => scope.device_id,
                      "request.id" => scope.env && scope.env["action_dispatch.request_id"] }.compact)
       number, text = Tasalio::Logger::SEVERITY.fetch(severity, [9, "info"])
       t = Tasalio.nanos.to_s
@@ -473,9 +481,16 @@ module Tasalio
       return nil if level == :debug && !@options&.dig(:debug)
 
       t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-      return nil if level != :debug && @said[cause] && t - @said[cause] < 60
+      if level != :debug
+        repeat = @lock.synchronize do
+          next true if @said[cause] && t - @said[cause] < 60
 
-      @said[cause] = t
+          @said.clear if @said.size > 1000
+          @said[cause] = t
+          false
+        end
+        return nil if repeat
+      end
       was = Thread.current[:tasalio_internal]
       Thread.current[:tasalio_internal] = true
       (@options && @options[:logger] || Tasalio.default_logger).public_send(level, "[tasalio] #{message}")
@@ -494,11 +509,11 @@ module Tasalio
       @transport&.after_fork
     end
 
-    # What Rails itself answers with a 4xx (rescue_responses) is not an error to report.
+    # What Rails itself answers with a 4xx (rescue_responses) is not an error to report, nor is an error it caused.
     def noise?(exception)
       return false unless defined?(::ActionDispatch::ExceptionWrapper)
 
-      ::ActionDispatch::ExceptionWrapper.status_code_for_exception(exception.class.name) < 500
+      Errors.causes(exception).any? { |e| ::ActionDispatch::ExceptionWrapper.status_code_for_exception(e.class.name) < 500 }
     rescue StandardError
       false
     end
@@ -621,8 +636,26 @@ module Tasalio
       @initial_context = @root.context.dup
     end
 
+    # Threads and fibers inherit Fiber storage by reference: a child gets its own copy of the scope on first use, and
+    # the root once the request or job that owned it has ended.
     def current
-      Fiber[@scope_key] || @root
+      owner, scope = Fiber[@scope_key]
+      return @root unless scope
+      return scope if owner.equal?(Fiber.current)
+      return @root if scope.ended
+
+      scope = scope.fork
+      Fiber[@scope_key] = [Fiber.current, scope]
+      scope
+    end
+
+    def within(scope, span = Fiber[@span_key])
+      previous = [Fiber[@scope_key], Fiber[@span_key]]
+      Fiber[@scope_key] = [Fiber.current, scope]
+      Fiber[@span_key] = span
+      yield
+    ensure
+      Fiber[@scope_key], Fiber[@span_key] = previous
     end
 
     def current_span
@@ -632,7 +665,7 @@ module Tasalio
     def guard(name, fallback = nil)
       yield
     rescue StandardError, SystemStackError => e
-      say(:warn, "#{name} failed: #{e.class}: #{e.message}", name)
+      say(:warn, "#{name} failed: #{e.class}: #{Tasalio::Errors.message(e)}", name)
       fallback
     end
 
@@ -673,13 +706,6 @@ module Tasalio
       nil
     end
 
-    def serialisable?(record)
-      JSON.generate(record)
-      true
-    rescue StandardError, SystemStackError
-      false
-    end
-
     def lib_context(scope)
       ctx = { "$lib" => "tasalio-ruby", "$lib_version" => VERSION, "$spec" => SPEC, "release" => @options[:release],
               "environment" => @options[:environment] }
@@ -690,25 +716,9 @@ module Tasalio
 
     # user, device, session for one call: a per-call id applies to that call only; an invalid one is false.
     def identity(scope, opts)
-      user = opts.key?("user_id") ? (Normalize.id(opts["user_id"]) || false) : user_of(scope)
+      user = opts.key?("user_id") ? (Normalize.id(opts["user_id"]) || false) : scope.user_id
       device = opts.key?("device_id") ? (Normalize.id(opts["device_id"]) || false) : scope.device_id
       [user, device, scope.session_id]
-    end
-
-    def user_of(scope)
-      scope.user_id || warden_user(scope.env)
-    end
-
-    def warden_user(env)
-      return nil unless env && (warden = env["warden"]) && !Fiber[:tasalio_warden]
-
-      Fiber[:tasalio_warden] = true
-      user = warden.user(run_callbacks: false)
-      user && Normalize.id(user.respond_to?(:id) ? user.id : nil)
-    rescue StandardError
-      nil
-    ensure
-      Fiber[:tasalio_warden] = nil if env && warden
     end
 
     def send_traits(user, device, set, set_once, unset)
@@ -723,9 +733,18 @@ module Tasalio
 
     def capture(exception, message, opts)
       return "" unless want?(:errors)
-      return "" if exception && @seen[exception]
+      return "" if (exception && @seen[exception]) || Thread.current[:tasalio_capturing] # a hook that reports again
 
       @seen[exception] = true if exception
+      Thread.current[:tasalio_capturing] = true
+      begin
+        build(exception, message, opts)
+      ensure
+        Thread.current[:tasalio_capturing] = nil
+      end
+    end
+
+    def build(exception, message, opts)
       scope = current
       user, device, session = identity(scope, opts)
       user = device = session = nil if user == false || device == false
@@ -740,7 +759,8 @@ module Tasalio
                    end
       trace, span = ids(scope)
       tags = scope.tags.merge(Hash === opts["tags"] ? (Normalize.copy(opts["tags"], redact: [], depth: 1, bytes: 200) || {}) : {})
-      context = (Normalize.copy(scope.context.merge(Hash === opts["context"] ? opts["context"] : {}), redact: @redact) || {})
+      context = scope.context.merge(execution_context).merge(Hash === opts["context"] ? opts["context"] : {})
+      context = Normalize.copy(context, redact: @redact) || {}
       context.merge!(lib_context(scope))
       level = opts["level"].to_s
       level = "warning" if level == "warn"
@@ -754,23 +774,30 @@ module Tasalio
       error.delete_if { |_, v| v.nil? || v == {} || v == [] }
       first = exceptions.first || {}
       text = "#{first["type"]}: #{first["value"]}"
-      return drop(:event_processor, :error) || "" if NOISE.any? { |n| text.include?(n) } || ignored?(exception, text)
+      return drop(:event_processor, :error) || "" if NOISE.any? { |n| text.include?(n) } || ignored?(exceptions, exception ? Errors.causes(exception) : [])
 
       error = hook(:before_send, error, :error) or return ""
-      return drop(:invalid, :error) || "" unless serialisable?(error)
       return drop(:sample_rate, :error) || "" if rand >= @options[:error_sample_rate]
       return drop(:deduplicated, :error) || "" if repeat?(text, error)
 
-      @transport.push(:error, error)
-      error["event_id"].to_s
+      @transport.push(:error, error) ? error["event_id"].to_s : ""
     end
 
-    def ignored?(exception, text)
+    # Rails.error.set_context and the executor's own context, whichever path captured first (plain values only).
+    def execution_context
+      return {} unless defined?(::ActiveSupport::ExecutionContext)
+
+      ::ActiveSupport::ExecutionContext.to_h.select { |_, v| PLAIN.any? { |c| c === v } }
+    end
+
+    # Every rule is checked against the error and each of its causes.
+    def ignored?(exceptions, chain)
+      texts = exceptions.map { |e| "#{e["type"]}: #{e["value"]}" }
       @options[:ignore_errors].any? do |rule|
         case rule
-        when String then !rule.empty? && text.include?(rule)
-        when Regexp then rule.match?(text)
-        when Class then exception.is_a?(rule)
+        when String then !rule.empty? && texts.any? { |t| t.include?(rule) }
+        when Regexp then texts.any? { |t| rule.match?(t) }
+        when Class then chain.any? { |e| e.is_a?(rule) }
         else false
         end
       end
@@ -780,12 +807,14 @@ module Tasalio
     def repeat?(text, error)
       key = [text, error["user_id"], error["device_id"]]
       t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-      @dedupe.delete_if { |_, started| t - started > DEDUPE_WINDOW } if @dedupe.size > 100
-      started = @dedupe[key]
-      return true if started && t - started < DEDUPE_WINDOW
+      @lock.synchronize do
+        @dedupe.delete_if { |_, started| t - started > DEDUPE_WINDOW } if @dedupe.size > 100
+        started = @dedupe[key]
+        next true if started && t - started < DEDUPE_WINDOW
 
-      @dedupe[key] = t
-      false
+        @dedupe[key] = t
+        false
+      end
     end
 
     def ids(scope)
@@ -837,12 +866,13 @@ module Tasalio
       span.finish
     end
 
-    def job_span(scope, name, system, queue)
+    def job_span(scope, name, system, queue, id)
       scope.sampled = Normalize.fnv(scope.trace_id) < @options[:traces_sample_rate] if scope.sampled.nil?
       parent = current_span
       Span.new(self, name.to_s, kind: :consumer, trace_id: scope.trace_id, parent_id: parent&.span_id || scope.parent_span_id,
                                 sampled: parent ? parent.sampled : scope.sampled,
-                                attributes: { "messaging.system" => system, "messaging.destination.name" => queue.to_s })
+                                attributes: { "messaging.system" => system, "messaging.destination.name" => queue.to_s,
+                                              "messaging.message.id" => id&.to_s }.compact)
     end
 
     def route_of(env)

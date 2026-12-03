@@ -7,7 +7,7 @@ module Tasalio
   class Scope
     MAX_BREADCRUMBS = 50
 
-    attr_accessor :user_id, :device_id, :session_id, :trace_id, :parent_span_id, :sampled, :env
+    attr_accessor :user_id, :device_id, :session_id, :trace_id, :parent_span_id, :sampled, :env, :ended
     attr_reader :tags, :context, :registered, :breadcrumbs
 
     def initialize(client, tags: {}, context: {}, registered: {})
@@ -20,6 +20,7 @@ module Tasalio
 
     def fork
       copy = dup
+      copy.ended = nil
       copy.instance_variable_set(:@tags, @tags.dup)
       copy.instance_variable_set(:@context, @context.dup)
       copy.instance_variable_set(:@registered, @registered.dup)

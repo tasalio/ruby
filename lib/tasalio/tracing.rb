@@ -52,9 +52,9 @@ module Tasalio
 
     def to_otlp(identity)
       status = { "code" => @status }
-      status["message"] = @message if @message && @status == 2
-      { "traceId" => @trace_id, "spanId" => @span_id, "parentSpanId" => @parent_id, "name" => @name, "kind" => @kind,
-        "startTimeUnixNano" => @start.to_s, "endTimeUnixNano" => Tasalio.nanos.to_s,
+      status["message"] = Normalize.text(@message, 1024) if @message && @status == 2
+      { "traceId" => @trace_id, "spanId" => @span_id, "parentSpanId" => @parent_id, "kind" => @kind,
+        "name" => Normalize.text(@name, 1024), "startTimeUnixNano" => @start.to_s, "endTimeUnixNano" => Tasalio.nanos.to_s,
         "attributes" => Tasalio.otlp_attributes(@attributes.merge(identity)), "status" => status }.compact
     end
   end
@@ -63,17 +63,21 @@ module Tasalio
     Process.clock_gettime(Process::CLOCK_REALTIME, :nanosecond)
   end
 
+  # OTLP attributes from any map: one bad value (NaN, invalid UTF-8, a raising to_s) costs only itself.
   def self.otlp_attributes(map)
     map.filter_map do |k, v|
       value = case v
               when nil then next
               when true, false then { "boolValue" => v }
               when Integer then { "intValue" => v.to_s }
-              when Float then { "doubleValue" => v }
-              when String then { "stringValue" => v }
-              else { "stringValue" => (Hash === v || Array === v) ? JSON.generate(v) : v.to_s }
+              when Float then v.finite? ? { "doubleValue" => v } : next
+              when String then { "stringValue" => Normalize.text(v, 4096) }
+              when Hash, Array then { "stringValue" => JSON.generate(Normalize.copy(v, redact: [], bytes: 1024)) }
+              else { "stringValue" => Normalize.text(v.to_s, 4096) }
               end
-      { "key" => k.to_s, "value" => value }
+      { "key" => Normalize.text(k, 256), "value" => value }
+    rescue StandardError, SystemStackError
+      nil
     end
   end
 

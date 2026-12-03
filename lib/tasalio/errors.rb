@@ -25,6 +25,16 @@ module Tasalio
       out
     end
 
+    def causes(exception)
+      out = []
+      e = exception
+      while e && out.size < MAX_EXCEPTIONS && out.none? { |x| x.equal?(e) }
+        out << e
+        e = e.cause
+      end
+      out
+    end
+
     def message(exception)
       Normalize.text(exception.message, 8192)
     rescue StandardError
@@ -47,7 +57,8 @@ module Tasalio
       else
         path, line, label = (location.absolute_path || location.path).to_s, location.lineno, location.label
       end
-      in_app = path.start_with?(root) && !path.match?(%r{/(gems|vendor/bundle)/}) && !path.start_with?(SDK_DIR)
+      local = path.start_with?(root) || !(File.absolute_path?(path) || path.start_with?("<", "(")) # config.ru, app.rb
+      in_app = local && !path.match?(%r{(\A|/)(gems|vendor/bundle)/}) && !path.start_with?(SDK_DIR)
       frame = { "file" => Normalize.text(in_app ? path.delete_prefix(root).delete_prefix("/") : path, 512),
                 "line" => line, "function" => Normalize.text(label, 512), "in_app" => in_app }
       add_context(frame, path, line, files) if in_app

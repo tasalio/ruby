@@ -63,16 +63,31 @@ module Tasalio
 
     def text(value, bytes)
       s = value.to_s
-      s = s.dup.force_encoding(Encoding::UTF_8) unless s.encoding == Encoding::UTF_8
+      s = utf8(s) unless s.encoding == Encoding::UTF_8
       s = s.scrub("�") unless s.valid_encoding?
       s.bytesize > bytes ? s.byteslice(0, bytes).scrub("") : s
     rescue StandardError
       ""
     end
 
+    # Binary and ASCII strings are read as UTF-8; anything else (Windows-1252, Shift_JIS) is transcoded.
+    def utf8(s)
+      return s.dup.force_encoding(Encoding::UTF_8) if s.encoding == Encoding::BINARY || s.encoding == Encoding::US_ASCII
+
+      s.encode(Encoding::UTF_8, invalid: :replace, undef: :replace, replace: "�")
+    rescue EncodingError
+      s.dup.force_encoding(Encoding::UTF_8)
+    end
+
+    RUNS = Hash.new { |h, r| h[r] = words(r).freeze } # the redact lists are configuration, so this stays small
+
     def redacted?(key, extra = REDACTED)
       found = words(key)
-      extra.any? { |r| String === r && !(run = words(r)).empty? && found.each_cons(run.size).include?(run) }
+      extra.any? do |r|
+        next false unless String === r && !(run = RUNS[r]).empty?
+
+        run.size == 1 ? found.include?(run[0]) : found.each_cons(run.size).include?(run)
+      end
     end
 
     def words(key) = key.gsub(/([a-z0-9])([A-Z])|([A-Z])([A-Z][a-z])/, '\1\3 \2\4').downcase.scan(/[^\s_.-]+/)

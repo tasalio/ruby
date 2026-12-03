@@ -1,0 +1,182 @@
+# frozen_string_literal: true
+
+require_relative "helper"
+require "rake"
+require "sidekiq"
+require "sidekiq-cron"
+
+# Scope inheritance, sampling, heartbeats that leave early, hostile input, Rake and Sidekiq options.
+class HardeningTest < Minitest::Test
+  class Recorder
+    attr_reader :requests
+
+    def initialize = @requests = []
+
+    def call(_method, url, _headers, body, _timeout)
+      body = Zlib.gunzip(body) if body&.b&.start_with?("\x1f\x8b".b)
+      @requests << [URI(url).path, body && body.start_with?("{") ? JSON.parse(body) : body]
+      [URI(url).path.start_with?("/v1/batch", "/v1/errors") ? 202 : 200, {}, "{}"]
+    end
+
+    def errors = @requests.select { |p, _| p == "/v1/errors" }.flat_map { |_, b| b["errors"] }
+    def spans = @requests.select { |p, _| p == "/v1/traces" }.flat_map { |_, b| b["resourceSpans"][0]["scopeSpans"][0]["spans"] }
+    def check_ins = @requests.map(&:first).select { |p| p.start_with?("/v1/check-ins/") }
+  end
+
+  RECORDER = Recorder.new
+  Tasalio.init(key: "tsl_sk_test", host: "https://ingest.test", transport: RECORDER, flush_interval_ms: 60_000,
+               heartbeats: { "nightly" => "tok-nightly" }, disabled_integrations: ["uncaught"])
+  MAIN = Tasalio.client
+
+  def setup = RECORDER.requests.clear
+
+  def client(**opts)
+    rec = Recorder.new
+    [Tasalio::Client.new({ key: "tsl_sk_test", host: "https://ingest.test", transport: rec, flush_interval_ms: 60_000 }.merge(opts)), rec]
+  end
+
+  def test_a_child_thread_gets_its_own_copy_of_the_scope
+    Tasalio.with_scope do
+      Tasalio.set_user("parent")
+      assert_equal "parent", Thread.new { Tasalio.client.scope.user_id }.value
+      assert_equal "child", Thread.new { Tasalio.set_user("child"); Tasalio.client.scope.user_id }.value
+      assert_equal "parent", Tasalio.client.scope.user_id
+    end
+  end
+
+  def test_a_pool_thread_started_in_a_request_does_not_keep_it
+    go = Queue.new
+    worker = nil
+    Tasalio::Middleware.new(lambda do |_|
+      Tasalio.set_user("req-user")
+      worker = Thread.new { go.pop && Tasalio.client.scope.user_id }
+      [200, {}, ["ok"]]
+    end).call("REQUEST_METHOD" => "GET", "PATH_INFO" => "/")
+    go << 1
+    assert_nil worker.value
+  end
+
+  def test_jobs_without_metadata_each_start_their_own_trace
+    c, rec = client(traces_sample_rate: 0.3)
+    40.times { c.job("CleanupJob", "sidekiq", "default", nil) { nil } }
+    assert c.flush
+    jobs = rec.spans.select { |s| s["kind"] == 5 }
+    assert_operator jobs.size, :>, 0
+    assert_operator jobs.size, :<, 40
+  end
+
+  def test_with_heartbeat_sends_ok_on_break_and_throw
+    [1].each { Tasalio.with_heartbeat("tok-break") { break } }
+    catch(:done) { Tasalio.with_heartbeat("tok-throw") { throw :done } }
+    assert Tasalio.flush
+    assert_equal %w[/v1/check-ins/tok-break/start /v1/check-ins/tok-break /v1/check-ins/tok-throw/start /v1/check-ins/tok-throw],
+                 RECORDER.check_ins
+  end
+
+  def test_hostile_span_values_cost_only_themselves
+    Tasalio.start_span("caf\xFF".b) do |span|
+      span.set_attribute("ratio", Float::NAN)
+      span.set_attribute("raw", "\xFF\xFE".b)
+      span.set_attribute("obj", Object.new.tap { |o| o.define_singleton_method(:to_s) { raise "no" } })
+    end
+    Tasalio::Middleware.new(->(_) { [200, {}, ["ok"]] }).call("REQUEST_METHOD" => "GET", "PATH_INFO" => "/caf\xFF".b)
+    assert Tasalio.flush
+    names = RECORDER.spans.map { |s| s["name"] }
+    assert_includes names, "caf�"
+    assert_includes names, "GET /caf�"
+    span = RECORDER.spans.find { |s| s["name"] == "caf�" }
+    assert_equal ["raw"], span["attributes"].map { |a| a["key"] }
+  end
+
+  def test_one_record_that_is_not_json_does_not_drop_the_batch
+    c, rec = client(before_send_log: ->(r) { r["bad"] = Float::NAN if r.dig("body", "stringValue") == "poison"; r })
+    c.logger.info("fine 1")
+    c.logger.info("poison")
+    c.logger.info("fine 2")
+    c.flush
+    bodies = rec.requests.select { |p, _| p == "/v1/logs" }.flat_map { |_, b| b["resourceLogs"][0]["scopeLogs"][0]["logRecords"] }.map { |l| l.dig("body", "stringValue") }
+    assert_equal ["fine 1", "fine 2"], bodies
+  end
+
+  def test_odd_exceptions_and_strings
+    bad = Class.new(StandardError) { def message = raise("no message for you") }
+    refute_empty Tasalio.capture_exception(bad.new)
+    assert_equal "café", Tasalio::Normalize.text("caf\xE9".dup.force_encoding("Windows-1252"), 100)
+    frame = Tasalio::Errors.frame("config.ru:3:in `block in <main>'", "/srv/app", {})
+    assert frame["in_app"], "a relative path is the app's own"
+    refute Tasalio::Errors.frame("<internal:kernel>:90:in `tap'", "/srv/app", {})["in_app"]
+  end
+
+  def test_a_before_send_that_reports_again_does_not_recurse
+    c, rec = client(before_send: ->(e) { Tasalio.capture_message("again"); e })
+    Tasalio.instance_variable_set(:@client, c)
+    refute_empty c.capture_message("first")
+    assert c.flush
+    assert_equal ["first"], rec.errors.map { |e| e.dig("exceptions", 0, "value") }
+  ensure
+    Tasalio.instance_variable_set(:@client, MAIN)
+  end
+
+  def test_ignore_errors_and_noise_look_at_causes
+    c, rec = client(ignore_errors: [KeyError])
+    begin
+      begin
+        raise KeyError, "inner"
+      rescue KeyError
+        raise "outer"
+      end
+    rescue RuntimeError => e
+      c.capture_exception(e)
+    end
+    assert c.flush
+    assert_empty rec.errors
+  end
+
+  def test_a_failed_rake_task_is_reported
+    app = Rake::Application.new
+    app.instance_variable_set(:@top_level_tasks, ["db:broken"])
+    capture_io { app.display_error_message(RuntimeError.new("rake broke")) }
+    assert Tasalio.flush
+    e = RECORDER.errors.find { |x| x.dig("exceptions", 0, "value") == "rake broke" }
+    assert_equal ["uncaught", "db:broken"], [e.dig("mechanism", "type"), e.dig("tags", "rake.task")]
+  end
+
+  def test_sidekiq_job_context_and_report_after_retries
+    worker = Tasalio::Sidekiq::ServerMiddleware.new
+    Tasalio.client.options[:sidekiq_report_after_retries] = true
+    first = { "class" => "SyncWorker", "jid" => "j9", "retry" => 3 }
+    last = first.merge("retry_count" => 2)
+    assert_raises(RuntimeError) { worker.call(nil, first, "low") { raise "sync broke 1" } }
+    assert_raises(RuntimeError) { worker.call(nil, last, "low") { raise "sync broke 2" } }
+    assert Tasalio.flush
+    assert_equal ["sync broke 2"], RECORDER.errors.map { |e| e.dig("exceptions", 0, "value") }
+    assert_equal({ "class" => "SyncWorker", "id" => "j9", "queue" => "low", "retry_count" => 2 }, RECORDER.errors[0].dig("context", "job"))
+  ensure
+    Tasalio.client.options[:sidekiq_report_after_retries] = false
+  end
+
+  def test_sidekiq_cron_hooks_enque_and_keeps_keywords
+    klass = Class.new do
+      def name = "nightly"
+      def enque!(time = nil, at: nil) = [time, at, Fiber[:tasalio_heartbeat]]
+    end
+    klass.prepend(Tasalio::Sidekiq::CronJob)
+    assert_equal [1, 5, "nightly"], klass.new.enque!(1, at: 5)
+  end
+
+  def test_concurrent_captures_flushes_and_close
+    c, rec = client
+    threads = 8.times.map do |t|
+      Thread.new do
+        50.times do |i|
+          c.track("t#{t}", { i: i })
+          c.flush(0)
+        end
+      end
+    end
+    threads.each(&:join)
+    closers = 3.times.map { Thread.new { c.close } }
+    assert_equal [true], closers.map(&:value).uniq
+    assert_equal 400, rec.requests.select { |p, _| p == "/v1/batch" }.sum { |_, b| b["batch"].size }
+  end
+end

@@ -13,7 +13,7 @@ module Tasalio
 
       def on_start(span, _parent_context)
         scope = @client.scope
-        { "user.id" => @client.send(:user_of, scope), "session.id" => scope.session_id, "device.id" => scope.device_id }
+        { "user.id" => scope.user_id, "session.id" => scope.session_id, "device.id" => scope.device_id }
           .each { |k, v| span.set_attribute(k, v) if v }
       rescue StandardError
         nil
@@ -26,10 +26,10 @@ module Tasalio
         @client.push_span(
           "traceId" => d.hex_trace_id, "spanId" => d.hex_span_id,
           "parentSpanId" => d.parent_span_id == ::OpenTelemetry::Trace::INVALID_SPAN_ID ? nil : d.parent_span_id.unpack1("H*"),
-          "name" => d.name, "kind" => KIND.fetch(d.kind, 1),
+          "name" => Normalize.text(d.name, 1024), "kind" => KIND.fetch(d.kind, 1),
           "startTimeUnixNano" => d.start_timestamp.to_s, "endTimeUnixNano" => d.end_timestamp.to_s,
           "attributes" => Tasalio.otlp_attributes(d.attributes || {}),
-          "status" => { "code" => STATUS.fetch(d.status.code, 0), "message" => d.status.description.to_s }
+          "status" => { "code" => STATUS.fetch(d.status.code, 0), "message" => Normalize.text(d.status.description, 1024) }
         )
       rescue StandardError
         nil

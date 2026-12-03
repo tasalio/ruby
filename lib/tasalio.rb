@@ -14,8 +14,8 @@ require_relative "tasalio/client"
 require_relative "tasalio/middleware"
 
 module Tasalio
-  DEFAULT_INTEGRATIONS = %w[net_http uncaught sidekiq sidekiq_cron otel rails active_job solid_queue rails_logger
-                            notifications].freeze
+  DEFAULT_INTEGRATIONS = %w[net_http uncaught rake warden sidekiq sidekiq_cron otel rails active_job action_cable solid_queue
+                            rails_logger notifications].freeze
 
   class << self
     attr_reader :client
@@ -39,7 +39,7 @@ module Tasalio
       install(@client)
       @client
     rescue StandardError => e
-      default_logger.error("[tasalio] init failed: #{e.class}: #{e.message}")
+      default_logger.error("[tasalio] init failed: #{e.class}: #{Tasalio::Errors.message(e)}")
       @client
     end
 
@@ -121,6 +121,8 @@ module Tasalio
       steps = {
         "net_http" => -> { Net::HTTP.prepend(NetHTTP) },
         "uncaught" => -> { at_exit { exit_handler } },
+        "rake" => -> { defined?(::Rake::Application) && ::Rake::Application.prepend(RakeTask) },
+        "warden" => -> { defined?(::Warden::Manager) && ::Warden::Manager.after_set_user { |user, *| warden_user(user) } },
         "sidekiq" => -> { defined?(::Sidekiq) && require_relative("tasalio/sidekiq") && Tasalio::Sidekiq.install },
         "otel" => -> { defined?(::OpenTelemetry::SDK) && require_relative("tasalio/otel") && Tasalio::OTel.install(client) }
       }
@@ -133,7 +135,15 @@ module Tasalio
     def setup(client, name, step)
       step.call
     rescue StandardError, ScriptError => e
-      client.say(:warn, "the #{name} integration could not be installed: #{e.class}: #{e.message}", :"integration_#{name}")
+      client.say(:warn, "the #{name} integration could not be installed: #{e.class}: #{Tasalio::Errors.message(e)}", :"integration_#{name}")
+    end
+
+    # The user Warden (Devise) loaded for this request, so nothing is fetched that the app did not ask for.
+    def warden_user(user)
+      scope = @client&.scope
+      scope.user_id ||= Normalize.id(user.id) if scope&.env && user.respond_to?(:id)
+    rescue StandardError
+      nil
     end
 
     # An uncaught exception reaches here as $!: report it, flush, then let the process die as it would have.
@@ -143,6 +153,17 @@ module Tasalio
         @client&.capture_exception(error, mechanism: { "type" => "uncaught", "handled" => false })
       end
       @client&.close
+    end
+  end
+
+  # Rake rescues a failing task and exits 1, which at_exit sees only as SystemExit.
+  module RakeTask
+    def display_error_message(error)
+      unless error.is_a?(SignalException)
+        Tasalio.client&.capture_exception(error, "mechanism" => { "type" => "uncaught", "handled" => false },
+                                                 "tags" => { "rake.task" => top_level_tasks.join(" ") })
+      end
+      super
     end
   end
 
