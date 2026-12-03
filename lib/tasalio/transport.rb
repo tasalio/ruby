@@ -13,6 +13,7 @@ module Tasalio
     GOVERNS = { "/v1/batch" => %w[event identify], "/v1/errors" => %w[error] }.freeze
     MAX_ITEMS = { "/v1/batch" => 1000, "/v1/errors" => 50, "/v1/logs" => 1000, "/v1/traces" => 1000 }.freeze
     MAX_BYTES = 5_242_880
+    USER_AGENT = "tasalio-ruby/#{VERSION}".freeze
     SIX_HOURS = 21_600
     MAX_ATTEMPTS = 10
     MONTHLY = %w[monthly_cap_exceeded monthly_error_cap_exceeded project_monthly_cap_exceeded
@@ -197,7 +198,7 @@ module Tasalio
     def request(method, path, headers, body, deadline = nil)
       timeout = @opts[:request_timeout_ms] / 1000.0
       timeout = [[deadline - now, 0.05].max, timeout].min if deadline
-      @send.call(method, @opts[:host] + path, headers, body, timeout)
+      @send.call(method, @opts[:host] + path, headers.merge("User-Agent" => USER_AGENT), body, timeout)
     end
 
     private
