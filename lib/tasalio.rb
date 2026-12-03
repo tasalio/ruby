@@ -14,7 +14,8 @@ require_relative "tasalio/client"
 require_relative "tasalio/middleware"
 
 module Tasalio
-  DEFAULT_INTEGRATIONS = %w[net_http uncaught sidekiq sidekiq_cron otel].freeze
+  DEFAULT_INTEGRATIONS = %w[net_http uncaught sidekiq sidekiq_cron otel rails active_job solid_queue rails_logger
+                            notifications].freeze
 
   class << self
     attr_reader :client
@@ -40,6 +41,24 @@ module Tasalio
     rescue StandardError => e
       default_logger.error("[tasalio] init failed: #{e.class}: #{e.message}")
       @client
+    end
+
+    def integration?(name)
+      opts = @client&.options or return false
+      opts[:default_integrations] && !opts[:disabled_integrations].map(&:to_s).include?(name)
+    end
+
+    # Marks jobs enqueued in the block as runs of the named heartbeat (a Solid Queue task key, a sidekiq-cron name).
+    def scheduled(name)
+      return yield unless @client&.options&.dig(:heartbeats)&.key?(name.to_s)
+
+      previous = Fiber[:tasalio_heartbeat]
+      Fiber[:tasalio_heartbeat] = name.to_s
+      begin
+        yield
+      ensure
+        Fiber[:tasalio_heartbeat] = previous
+      end
     end
 
     def default_logger
@@ -99,11 +118,11 @@ module Tasalio
       return unless client.active?
 
       opts = client.options
-      names = opts[:default_integrations] ? DEFAULT_INTEGRATIONS - opts[:disabled_integrations].map(&:to_s) : []
+      names = DEFAULT_INTEGRATIONS.select { |n| integration?(n) }
       Net::HTTP.prepend(NetHTTP) if names.include?("net_http")
       at_exit { exit_handler } if names.include?("uncaught")
       require_relative "tasalio/sidekiq" if names.include?("sidekiq") && defined?(::Sidekiq)
-      Tasalio::Sidekiq.install(names.include?("sidekiq_cron")) if defined?(Tasalio::Sidekiq)
+      Tasalio::Sidekiq.install if defined?(Tasalio::Sidekiq)
       require_relative "tasalio/otel" if names.include?("otel") && defined?(::OpenTelemetry::SDK)
       Tasalio::OTel.install(client) if defined?(Tasalio::OTel)
       opts[:integrations].each do |integration|

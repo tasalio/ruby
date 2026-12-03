@@ -390,13 +390,19 @@ module Tasalio
     def record_span(span)
       return unless traced?
 
-      if (@spans[span.trace_id] += 1) > MAX_SPANS
+      scope = current
+      push_span(span.to_otlp({ "user.id" => user_of(scope), "session.id" => scope.session_id, "device.id" => scope.device_id }))
+    end
+
+    def push_span(data)
+      return unless active? && @options[:traces] && @otlp
+
+      if (@spans[data["traceId"]] += 1) > MAX_SPANS
         @transport.count("queue_overflow", :span)
         return
       end
       @spans.clear if @spans.size > 10_000 # ponytail: forgets old traces wholesale; an LRU if a process runs 10k traces at once
-      scope = current
-      data = hook(:before_send_span, span.to_otlp({ "user.id" => user_of(scope), "session.id" => scope.session_id, "device.id" => scope.device_id }), :span)
+      data = hook(:before_send_span, data, :span)
       @transport.push(:span, data) if data
     end
 
@@ -488,6 +494,15 @@ module Tasalio
       @transport&.after_fork
     end
 
+    # What Rails itself answers with a 4xx (rescue_responses) is not an error to report.
+    def noise?(exception)
+      return false unless defined?(::ActionDispatch::ExceptionWrapper)
+
+      ::ActionDispatch::ExceptionWrapper.status_code_for_exception(exception.class.name) < 500
+    rescue StandardError
+      false
+    end
+
     # Runs a small send of every kind and prints what the server answered (rails tasalio:test).
     def self_test(out = $stdout)
       return out.puts("Tasalio is not sending: it has no key or is disabled.") unless active?
@@ -562,6 +577,8 @@ module Tasalio
                     end
       end
       given.each do |raw, value|
+        next if value.nil?
+
         name = raw.to_s.to_sym
         unless DEFAULTS.key?(name)
           say(:warn, "unknown option #{raw.inspect} ignored", :"option_#{raw}")
@@ -770,14 +787,6 @@ module Tasalio
       false
     end
 
-    def noise?(exception)
-      return false unless defined?(::ActionDispatch::ExceptionWrapper)
-
-      ::ActionDispatch::ExceptionWrapper.status_code_for_exception(exception.class.name) < 500
-    rescue StandardError
-      false
-    end
-
     def ids(scope)
       if @otel && defined?(::OpenTelemetry::Trace) && (ctx = ::OpenTelemetry::Trace.current_span.context).valid?
         return [ctx.hex_trace_id, ctx.hex_span_id]
@@ -838,7 +847,8 @@ module Tasalio
     def route_of(env)
       return nil unless Hash === env
 
-      if (pattern = env["action_dispatch.route_uri_pattern"])
+      pattern = env["action_dispatch.route_uri_pattern"] || (route = env["action_dispatch.route"]) && route.path.spec
+      if pattern
         pattern.to_s.delete_suffix("(.:format)")
       elsif (route = env["sinatra.route"])
         route.to_s.split(" ", 2).last
@@ -849,7 +859,7 @@ module Tasalio
       req = {}
       if Hash === env
         req["method"] = env["REQUEST_METHOD"]
-        req["url"] = "#{env["rack.url_scheme"]}://#{env["HTTP_HOST"]}#{env["SCRIPT_NAME"]}#{env["PATH_INFO"]}" if env["HTTP_HOST"]
+        req["url"] = "#{env["rack.url_scheme"]}://#{env["HTTP_HOST"] || env["SERVER_NAME"]}#{env["SCRIPT_NAME"]}#{env["PATH_INFO"]}"
         req["route"] = route_of(env)
         params = env["action_dispatch.request.path_parameters"]
         req["controller"], req["action"] = params[:controller], params[:action] if Hash === params

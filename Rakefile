@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
-require "rake/testtask"
-
-Rake::TestTask.new(:test) { |t| t.pattern = "test/*_test.rb" }
+# Each file in its own process: they install a global client and patch Net::HTTP in different ways.
+task :test do
+  Dir["test/*_test.rb"].sort.each { |f| ruby "-Itest", f }
+end
 task default: :test
