@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Ruby ${{ matrix.ruby }}, Rails ${{ matrix.rails }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        ruby: ["3.2", "3.3", "3.4"]
+        rails: ["7.2", "8.0", "8.1"]
+    env:
+      RAILS_VERSION: ${{ matrix.rails }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: ${{ matrix.ruby }}
+          bundler-cache: true
+      - name: Unit tests, spec fixtures, Rails, Sidekiq and OpenTelemetry
+        run: bundle exec rake
+
+  spec:
+    name: Spec copy and e2e apps
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+    env:
+      TASALIO_HOST: http://localhost:4318
+      REDIS_URL: redis://localhost:6379/0
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        id: spec
+        continue-on-error: true
+        with:
+          repository: tasalio/spec
+          path: .spec
+          token: ${{ secrets.SPEC_TOKEN || github.token }}
+      - name: Say why the rest is skipped
+        if: steps.spec.outcome != 'success'
+        run: echo "::warning::Could not check out tasalio/spec; add a SPEC_TOKEN secret that can read it."
+      - uses: actions/setup-node@v5
+        if: steps.spec.outcome == 'success'
+        with:
+          node-version: 24
+      - uses: ruby/setup-ruby@v1
+        if: steps.spec.outcome == 'success'
+        with:
+          ruby-version: "3.3"
+      - name: Vendored spec is current
+        if: steps.spec.outcome == 'success'
+        run: .spec/bin/sync --check .
+      - name: Start the mock ingest
+        if: steps.spec.outcome == 'success'
+        run: node .spec/mock-ingest/server.mjs 4318 &
+      - name: Rails 8 app (Puma cluster, Solid Queue, Sidekiq, sidekiq-cron)
+        if: steps.spec.outcome == 'success'
+        run: e2e/apps/rails/test.sh
+      - name: Sinatra app
+        if: steps.spec.outcome == 'success'
+        run: e2e/apps/sinatra/test.sh

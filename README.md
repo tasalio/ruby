@@ -1,0 +1,142 @@
+# tasalio
+
+Errors, events, logs, traces and heartbeats from Ruby and Rails to [Tasalio](https://tasalio.com). Ruby 3.2+, Rails 7.2 to 8.1. No runtime dependencies.
+
+## Rails
+
+```bash
+bundle add tasalio
+bin/rails g tasalio:install
+```
+
+Set the project's secret key (`tsl_sk_…`) in `TASALIO_KEY`, or under `tasalio: key:` in `bin/rails credentials:edit`. That is all: with the key alone the Railtie sends
+
+- **errors** through `Rails.error` (requests, ActiveJob, Solid Queue, GoodJob, `rails runner`), once each, with the route, controller, action and user. What Rails answers with a 4xx (`rescue_responses`) is not reported.
+- **the user** from Warden and Devise on every error, event, log and span. For anything else, `Tasalio.set_user(current_user)` or `Tasalio.identify(user.id, email: user.email)`.
+- **logs**: `Rails.logger` broadcasts to Tasalio as OTLP (info and above), with the request's trace, user and request id. `Rails.logger.error(exception)` is also an error.
+- **traces**: a span per request, per job, per `Net::HTTP` call, and per `sql.active_record` query (literals masked), view render and cache call.
+- **jobs**: ActiveJob carries the request's trace and identity in its own serialisation; each job runs in its own scope; a failure that escapes the job (after `retry_on`) is captured once; the sender is woken after each job.
+- **heartbeats** for Solid Queue recurring tasks and sidekiq-cron jobs you map to a token (below).
+
+`rails tasalio:test` sends an error, an event, a log and a span and prints what the server answered.
+
+### Heartbeats
+
+Map a Solid Queue recurring task key (`config/recurring.yml`) or a sidekiq-cron job name to the heartbeat's token:
+
+```ruby
+Tasalio.init(heartbeats: { "nightly_cleanup" => ENV["TASALIO_HEARTBEAT_NIGHTLY"] })
+```
+
+Each run sends `start`, then `ok`, or `fail` with the error. Anything else (GoodJob cron, rake, a script):
+
+```ruby
+Tasalio.monitor("<token>") { NightlySync.run }      # start, then ok or fail; returns the block's value
+Tasalio.check_in("<token>", 3)                        # an exit code; "start", "ok", "fail" also work
+```
+
+### Hotwire, Turbo and importmap
+
+Page views, web vitals and replay come from the browser SDK. Turbo Drive navigates with `history.pushState`, which the browser SDK already follows, so no Turbo-specific code is needed. With importmap:
+
+```ruby
+# config/importmap.rb
+pin "@tasalio/browser", to: "https://in.tasalio.com/sdk/<version>/tasalio.mjs"
+```
+
+```js
+// app/javascript/application.js
+import { init } from "@tasalio/browser"
+init({ key: "tsl_pk_…" }) // the public key
+```
+
+The browser SDK writes the `tsl_did` and `tsl_ses` cookies and sends `baggage` on its own requests, so a server error, log or event belongs to the same visitor and session without any code here. Call `reset()` in the browser on logout.
+
+## Sidekiq
+
+With `sidekiq` in the Gemfile, `Tasalio.init` adds a client middleware (the enqueuing scope's trace and identity go into the job hash) and a server middleware (a fresh scope per job, a CONSUMER span, each failure captured). ActiveJob jobs run through Sidekiq are left to the ActiveJob integration.
+
+## Sinatra and any Rack app
+
+```ruby
+require "tasalio"
+Tasalio.init # key from TASALIO_KEY
+
+class App < Sinatra::Base
+  use Tasalio::Middleware
+end
+```
+
+The middleware opens a fresh scope per request (trace from `traceparent`, device and session from `baggage` or the `tsl_did` and `tsl_ses` cookies), sends a SERVER span named by the route, and captures errors that escape the app or that Sinatra turned into a 500.
+
+## Plain Ruby
+
+```ruby
+require "tasalio"
+Tasalio.init(key: ENV["TASALIO_KEY"])
+
+Tasalio.capture_exception(error, tags: { plan: "pro" })
+Tasalio.capture_message("cache cold", "warning")
+Tasalio.track("order_placed", { total_cents: 1200 }, user_id: "u_1")
+Tasalio.identify("u_1", { email: "ada@example.com" }, { created: "2026-01-02" })
+Tasalio.logger.info("loaded user", user_id: 7)
+Tasalio.start_span("load cart") { |span| span.set_attribute("items", 3) }
+Tasalio.with_scope { Tasalio.set_user("u_1"); work }   # a forked scope for this block only
+Tasalio.flush                                          # true when everything queued was accepted
+```
+
+The full surface: `capture_exception`, `capture_message`, `track`, `identify`, `set_traits`, `unset_traits`, `set_user`, `reset`, `set_tag`, `set_tags`, `set_context`, `register`, `unregister`, `add_breadcrumb`, `with_scope`, `enter_scope`, `scope_from_request`, `check_in`, `with_heartbeat` (`monitor`), `start_span`, `logger`, `flush`, `close`. Every call is guarded: a wrong argument is a logged no-op, never an exception in your code.
+
+**Scope.** Each request and job has its own scope (user, device, session, tags, context, registered properties, breadcrumbs), kept in Fiber storage, so threads and fibers serving other requests never see it. Threads started inside a request inherit it. `set_user(nil)` clears the user only; `reset` clears the whole scope. In a backend there is no logout to do: each request starts fresh.
+
+**Processes.** One background thread sends batches every 5 seconds or at 100 records. After a fork (Puma cluster, Unicorn, Solid Queue's supervisor) the child starts its own sender with an empty queue. On exit the SDK reports an uncaught exception, then flushes within `shutdown_timeout_ms`. In a short-lived process call `Tasalio.flush` or `Tasalio.close` yourself.
+
+## Options
+
+Pass them to `Tasalio.init`. An option in code wins over its environment variable.
+
+| Option | Env | Default | |
+|---|---|---|---|
+| `key` | `TASALIO_KEY` | none | The secret key `tsl_sk_…`. A public `tsl_pk_…` key sends errors and events only. No key: nothing is sent, one error is logged |
+| `host` | `TASALIO_HOST` | `https://in.tasalio.com` | |
+| `enabled` | `TASALIO_ENABLED` | `true` | |
+| `debug` | `TASALIO_DEBUG` | `false` | Logs every drop, hold and response |
+| `release` | `TASALIO_RELEASE` | detected | From `KAMAL_VERSION`, `HEROKU_SLUG_COMMIT`, `RENDER_GIT_COMMIT`, `FLY_IMAGE_REF`, `GITHUB_SHA` and others |
+| `environment` | `TASALIO_ENVIRONMENT` | `Rails.env`, else `production` | |
+| `service` | `TASALIO_SERVICE` | the Rails app's name | `service.name` on logs and spans |
+| `errors`, `events`, `logs`, `traces` | | `true` | Turn one product off |
+| `error_sample_rate`, `event_sample_rate` | | `1` | Events are sampled per person |
+| `traces_sample_rate` | `TASALIO_TRACES_SAMPLE_RATE` | `1` | Decided at the root; an incoming `traceparent` is followed |
+| `flush_at`, `flush_interval_ms` | | `100`, `5000` | |
+| `max_queue_size` | | `1000` | Events go before errors |
+| `request_timeout_ms`, `shutdown_timeout_ms` | | `10000`, `2000` | |
+| `send_default_pii` | | `false` | `true` keeps `Authorization` and `Cookie` headers on errors |
+| `redacted_keys` | | `[]` | Added to the built-in list (`password`, `token`, `secret`, `auth`, `session`, `cookie`, `card` …) |
+| `ignore_errors` | | `[]` | Strings (substring), regexps or exception classes |
+| `before_send`, `before_track`, `before_breadcrumb`, `before_send_log`, `before_send_span` | | none | Return the record, changed or not, or `nil` to drop it |
+| `trace_propagation_targets` | | `[]` | Your hosts that receive `traceparent` and `baggage` on outgoing `Net::HTTP` calls |
+| `heartbeats` | | `{}` | Solid Queue task keys or sidekiq-cron names to heartbeat tokens |
+| `integrations` | | `[]` | Objects with `setup(client)` |
+| `default_integrations` | | `true` | `false` turns every default below off |
+| `disabled_integrations` | | `[]` | Names of defaults to turn off |
+| `logger` | | `Rails.logger`, else `$stderr` | Where the SDK writes its own messages |
+
+Default integrations: `net_http`, `uncaught` (at exit), `sidekiq`, `sidekiq_cron`, `otel`, and in Rails `rails` (the `Rails.error` subscriber), `active_job`, `solid_queue`, `rails_logger`, `notifications` (SQL, view and cache spans). `Tasalio::Middleware` is inserted first in the Rails middleware stack.
+
+## OpenTelemetry
+
+If the app already runs the OpenTelemetry SDK (`OpenTelemetry::SDK.configure` in an initializer that loads before Tasalio's), Tasalio adds a span processor to it: each span gets `user.id`, `session.id` and `device.id` and is sent to Tasalio, and errors and logs carry the OpenTelemetry trace. Tasalio's own tracer stands aside.
+
+## For coding agents
+
+```markdown
+Tasalio (errors, events, logs, traces, heartbeats) is installed with the `tasalio` gem.
+Rails: `bundle add tasalio && bin/rails g tasalio:install`, then set TASALIO_KEY (tsl_sk_...). Nothing else is needed for
+errors, logs, traces and the Devise user. Track product events with `Tasalio.track("name", { props })`, link people with
+`Tasalio.identify(user.id, { email: user.email })`, heartbeats with `heartbeats: { "<recurring task key>" => token }` in
+config/initializers/tasalio.rb. Check the setup with `bin/rails tasalio:test`.
+```
+
+## Licence
+
+MIT
