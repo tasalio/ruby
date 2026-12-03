@@ -4,14 +4,18 @@ module Tasalio
   module Rails
     # Rails.error is the main capture path: requests, ActiveJob (Solid Queue, GoodJob) and runner report through it.
     class ErrorSubscriber
-      PLAIN = [String, Symbol, Numeric, TrueClass, FalseClass, NilClass, Hash, Array].freeze
-
       def report(error, handled:, severity:, context:, source: nil)
         client = Tasalio.client
         return unless client&.active?
         return if (handled && source.to_s.end_with?("cache_store.active_support")) || client.noise?(error)
 
-        context = (context || {}).select { |_, v| PLAIN.any? { |c| c === v } }
+        # Sidekiq's retrier re-raises a job's error as Handled, which its executor reports: the job hook already has it.
+        if defined?(::Sidekiq::JobRetry::Handled) && error.is_a?(::Sidekiq::JobRetry::Handled)
+          return if error.is_a?(::Sidekiq::JobRetry::Skip) || error.cause.nil?
+
+          error = error.cause
+        end
+        context = (context || {}).select { |_, v| Client::PLAIN.any? { |c| c === v } }
         client.capture_exception(error, "level" => severity.to_s, "context" => context, "tags" => { "rails.source" => source },
                                         "mechanism" => { "type" => "framework", "handled" => handled })
       end
@@ -33,7 +37,39 @@ module Tasalio
         client = Tasalio.client
         return super unless client&.active?
 
-        client.job(self.class.name, "active_job", queue_name, @tasalio) { super }
+        context = { "class" => self.class.name, "id" => job_id, "queue" => queue_name, "executions" => executions.to_i + 1 }
+        client.job(self.class.name, "active_job", queue_name, @tasalio, context) { super }
+      end
+    end
+
+    # ActionCable logs and swallows what a channel raises: each subscribe, unsubscribe and action gets a scope from
+    # the connection's request, and its error is captured.
+    module CableChannel
+      def subscribe_to_channel = Rails.cable(self, "subscribe") { super }
+      def unsubscribe_from_channel = Rails.cable(self, "unsubscribe") { super }
+      def perform_action(data) = Rails.cable(self, Hash === data ? data["action"] : nil) { super }
+    end
+
+    def self.cable(channel, action)
+      client = Tasalio.client
+      return yield unless client&.active?
+
+      scope = begin
+        env = channel.connection.env
+        client.scope_from_request(env).tap do |s|
+          s.env = env
+          s.set_context("action_cable", "channel" => channel.class.name, "action" => action.to_s)
+        end
+      rescue StandardError
+        nil
+      end
+      client.with_scope(scope) do
+        yield
+      rescue Exception => e # rubocop:disable Lint/RescueException
+        client.capture_exception(e, "mechanism" => { "type" => "framework", "handled" => false }) unless e.is_a?(SignalException)
+        raise
+      ensure
+        scope&.ended = true
       end
     end
 
@@ -51,7 +87,7 @@ module Tasalio
       module_function
 
       def subscribe(client)
-        on("sql.active_record") do |e|
+        on(client, "sql.active_record") do |e|
           p = e.payload
           next if p[:name] == "SCHEMA" || p[:cached]
 
@@ -63,19 +99,19 @@ module Tasalio
                "db.query.text" => Normalize.text(sql.gsub(LITERALS, "?"), 2048))
         end
         %w[render_template.action_view render_partial.action_view render_collection.action_view].each do |name|
-          on(name) do |e|
+          on(client, name) do |e|
             file = e.payload[:identifier].to_s.delete_prefix("#{Tasalio.root}/")
             span(client, e, "#{name.split(".").first.tr("_", " ")} #{file}", :internal, "code.filepath" => file)
           end
         end
         %w[cache_read.active_support cache_write.active_support cache_fetch_hit.active_support].each do |name|
-          on(name) { |e| span(client, e, name.delete_suffix(".active_support"), :internal, "cache.hit" => e.payload[:hit]) }
+          on(client, name) { |e| span(client, e, name.delete_suffix(".active_support"), :internal, "cache.hit" => e.payload[:hit]) }
         end
       end
 
-      def on(name, &block)
+      def on(client, name)
         ActiveSupport::Notifications.subscribe(name) do |event|
-          block.call(event)
+          yield event if client.sampled_span?
         rescue StandardError
           nil
         end
@@ -88,17 +124,23 @@ module Tasalio
 
     def self.install(client)
       ::Rails.error.subscribe(ErrorSubscriber.new) if Tasalio.integration?("rails")
+      client.redact.concat(::Rails.application.config.filter_parameters.filter_map { |f| f.to_s if String === f || Symbol === f })
       ActiveSupport.on_load(:active_job) { prepend Tasalio::Rails::ActiveJob } if Tasalio.integration?("active_job")
+      ActiveSupport.on_load(:action_cable_channel) { prepend Tasalio::Rails::CableChannel } if Tasalio.integration?("action_cable")
       if Tasalio.integration?("solid_queue")
         ActiveSupport.on_load(:solid_queue_record) { SolidQueue::RecurringTask.prepend(Tasalio::Rails::SolidQueueTask) }
       end
       Notifications.subscribe(client) if Tasalio.integration?("notifications")
-      if Tasalio.integration?("rails_logger") && ::Rails.logger.respond_to?(:broadcast_to)
-        client.logger.level = [::Rails.logger.level, ::Logger::INFO].max
-        ::Rails.logger.broadcast_to(client.logger)
+      if Tasalio.integration?("rails_logger")
+        if ::Rails.logger.respond_to?(:broadcast_to)
+          client.logger.level = [::Rails.logger.level, ::Logger::INFO].max
+          ::Rails.logger.broadcast_to(client.logger)
+        else
+          client.debug("Rails.logger (#{::Rails.logger.class}) cannot broadcast, so Rails logs are not sent; add Tasalio.logger to your logger")
+        end
       end
     rescue StandardError => e
-      client.say(:warn, "the Rails integration could not be installed: #{e.class}: #{e.message}", :rails)
+      client.say(:warn, "the Rails integration could not be installed: #{e.class}: #{Tasalio::Errors.message(e)}", :rails)
     end
 
     class Railtie < ::Rails::Railtie

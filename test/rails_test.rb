@@ -6,6 +6,11 @@ require "rails"
 require "action_controller/railtie"
 require "active_job/railtie"
 require "active_record/railtie"
+require "action_cable/engine"
+require "action_cable/channel/test_case"
+require "warden"
+require "sidekiq"
+require "sidekiq/job_retry"
 require "rack/mock"
 require "tmpdir"
 require "tasalio/rails"
@@ -31,11 +36,6 @@ class RailsTest < Minitest::Test
   RECORDER = Recorder.new
   User = Struct.new(:id)
 
-  class FakeWarden
-    def initialize(user) = @user = user
-    def user(*) = @user
-  end
-
   class App < Rails::Application
     config.root = File.expand_path("..", __dir__)
     config.eager_load = false
@@ -46,6 +46,12 @@ class RailsTest < Minitest::Test
     config.action_dispatch.show_exceptions = :all
     config.consider_all_requests_local = false
     config.active_support.deprecation = :silence
+    config.filter_parameters += [:card_pin]
+    config.middleware.use Warden::Manager
+  end
+
+  class BoomChannel < ActionCable::Channel::Base
+    def explode(_data) = raise("cable broke")
   end
 
   class ReportJob < ActiveJob::Base
@@ -57,6 +63,8 @@ class RailsTest < Minitest::Test
 
   class ThingsController < ActionController::Base
     def show
+      request.env["warden"].set_user(User.new(params[:uid].to_i), store: false) if params[:uid]
+      Rails.error.set_context(tenant: "acme", card_pin: "1234")
       Tasalio.track("viewed")
       Rails.logger.info("showing #{params[:id]}")
       ActiveRecord::Base.connection.select_value("SELECT 42 WHERE 'secret' = 'secret'")
@@ -81,7 +89,7 @@ class RailsTest < Minitest::Test
   end
 
   def test_request_error_is_reported_once_with_route_controller_and_user
-    response = get("/things/bad", "warden" => FakeWarden.new(User.new(7)))
+    response = get("/things/bad?uid=7")
     assert_equal 500, response.status
     assert Tasalio.flush
     errors = RECORDER.items("/v1/errors", "errors")
@@ -92,11 +100,12 @@ class RailsTest < Minitest::Test
     assert_equal "/things/:id", e.dig("request", "route")
     assert_equal "rails_test/things", e.dig("request", "controller")
     assert_equal "/things/:id", e.dig("context", "$route")
+    assert_equal ["acme", "[Filtered]"], [e.dig("context", "tenant"), e.dig("context", "card_pin")], "Rails.error context, filter_parameters"
     assert e.dig("exceptions", 0, "stack").last["in_app"]
   end
 
   def test_event_log_and_spans_carry_the_request
-    get("/things/1", "HTTP_BAGGAGE" => "tasalio.device_id=d-1", "warden" => FakeWarden.new(User.new(9)))
+    get("/things/1?uid=9", "HTTP_BAGGAGE" => "tasalio.device_id=d-1")
     assert Tasalio.flush
     event = RECORDER.items("/v1/batch", "batch").find { |x| x["name"] == "viewed" }
     assert_equal %w[9 d-1], [event["user_id"], event["device_id"]]
@@ -115,11 +124,45 @@ class RailsTest < Minitest::Test
   end
 
   def test_active_job_failure_is_captured_once_as_a_job_error
-    assert_raises(ArgumentError) { ReportJob.perform_now(true) }
+    job = ReportJob.new(true)
+    assert_raises(ArgumentError) { job.perform_now }
     assert Tasalio.flush
     errors = RECORDER.items("/v1/errors", "errors").select { |e| e.dig("exceptions", 0, "value") == "job broke" }
     assert_equal 1, errors.size
     assert_equal "job", errors[0].dig("mechanism", "type")
+    assert_equal({ "class" => "RailsTest::ReportJob", "id" => job.job_id, "queue" => "default", "executions" => 1 },
+                 errors[0].dig("context", "job"))
+  end
+
+  # Sidekiq's processor: the retrier re-raises the job's error as Handled inside the reloader, which reports it.
+  def test_a_failed_sidekiq_job_on_rails_is_reported_once
+    job = { "class" => "AuditWorker", "jid" => "j1", "args" => [] }
+    assert_raises(Sidekiq::JobRetry::Handled) do
+      Rails.application.executor.wrap(source: "job.sidekiq") do
+        Tasalio::Sidekiq::ServerMiddleware.new.call(nil, job, "default") { raise "audit broke" }
+      rescue RuntimeError
+        raise Sidekiq::JobRetry::Handled
+      end
+    end
+    assert Tasalio.flush
+    types = RECORDER.items("/v1/errors", "errors").map { |e| e.dig("exceptions", 0, "type") }
+    assert_equal ["RuntimeError"], types
+  end
+
+  def test_no_user_without_warden_fetching_one
+    get("/things/bad")
+    assert Tasalio.flush
+    refute RECORDER.items("/v1/errors", "errors").find { |x| x.dig("exceptions", 0, "value") == "boom bad" }.key?("user_id")
+  end
+
+  def test_action_cable_errors_are_captured_in_the_connection_scope
+    connection = ActionCable::Channel::ConnectionStub.new
+    connection.define_singleton_method(:env) { { "HTTP_COOKIE" => "tsl_did=d-cable" } }
+    channel = BoomChannel.new(connection, "{}", {})
+    assert_raises(RuntimeError) { channel.perform_action("action" => "explode") }
+    assert Tasalio.flush
+    e = RECORDER.items("/v1/errors", "errors").find { |x| x.dig("exceptions", 0, "value") == "cable broke" }
+    assert_equal ["d-cable", "explode"], [e["device_id"], e.dig("context", "action_cable", "action")]
   end
 
   def test_rails_error_handle_is_a_handled_warning

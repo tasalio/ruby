@@ -17,14 +17,25 @@ module Tasalio
         client = Tasalio.client
         return yield if !client&.active? || job.key?("wrapped")
 
-        client.job(job["class"], "sidekiq", queue, job["tasalio"], &block)
+        context = { "class" => job["class"], "id" => job["jid"], "queue" => queue, "retry_count" => job["retry_count"] }.compact
+        client.job(job["class"], "sidekiq", queue, job["tasalio"], context, quiet: retried?(client, job), &block)
+      end
+
+      # With sidekiq_report_after_retries, only the last attempt reports.
+      def retried?(client, job)
+        return false unless client.options[:sidekiq_report_after_retries]
+
+        limit = job["retry"] == true ? (::Sidekiq.default_configuration[:max_retries] || 25) : job["retry"]
+        Integer === limit && limit.positive? && (job["retry_count"] || -1) < limit - 1
+      rescue StandardError
+        false
       end
     end
 
+    # sidekiq-cron 1.x calls enque!, 2.x enqueue!.
     module CronJob
-      def enqueue!(*)
-        Tasalio.scheduled(name) { super }
-      end
+      def enque!(...) = Tasalio.scheduled(name) { super }
+      def enqueue!(...) = Tasalio.scheduled(name) { super }
     end
 
     def self.install
