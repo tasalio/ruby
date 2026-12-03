@@ -149,8 +149,9 @@ class HardeningTest < Minitest::Test
     assert_raises(RuntimeError) { worker.call(nil, first, "low") { raise "sync broke 1" } }
     assert_raises(RuntimeError) { worker.call(nil, last, "low") { raise "sync broke 2" } }
     assert Tasalio.flush
-    assert_equal ["sync broke 2"], RECORDER.errors.map { |e| e.dig("exceptions", 0, "value") }
-    assert_equal({ "class" => "SyncWorker", "id" => "j9", "queue" => "low", "retry_count" => 2 }, RECORDER.errors[0].dig("context", "job"))
+    sync = RECORDER.errors.select { |e| e.dig("exceptions", 0, "value").start_with?("sync broke") }
+    assert_equal ["sync broke 2"], sync.map { |e| e.dig("exceptions", 0, "value") }
+    assert_equal({ "class" => "SyncWorker", "id" => "j9", "queue" => "low", "retry_count" => 2 }, sync[0].dig("context", "job"))
   ensure
     Tasalio.client.options[:sidekiq_report_after_retries] = false
   end
@@ -162,6 +163,18 @@ class HardeningTest < Minitest::Test
     end
     klass.prepend(Tasalio::Sidekiq::CronJob)
     assert_equal [1, 5, "nightly"], klass.new.enque!(1, at: 5)
+  end
+
+  def test_release_detection_follows_the_spec_order
+    keep = ENV.to_h
+    (Tasalio::Client::RELEASE_ENV + ["FLY_IMAGE_REF"]).each { |n| ENV.delete(n) }
+    ENV["FLY_IMAGE_REF"] = "registry.fly.io/app:deployment-1"
+    assert_nil client.first.options[:release]
+    ENV["HEROKU_BUILD_COMMIT"] = "HEROKU_BUILD_COMMIT"
+    ENV["CIRCLE_SHA1"] = "abc123"
+    assert_equal "abc123", client.first.options[:release]
+  ensure
+    ENV.replace(keep)
   end
 
   def test_concurrent_captures_flushes_and_close

@@ -52,6 +52,7 @@ class FaultsTest < Minitest::Test
       when :slow then sleep(10) && reply(s, 200)
       when :garbage then s.write("\x00\xFFnot http at all\r\n\r\n".b)
       when 429 then reply(s, 429, "Retry-After: 60\r\n")
+      when 413 then sleep(0.03) && reply(s, 413) # each split half costs a round trip; close must still keep its budget
       else reply(s, @mode)
       end
     rescue StandardError

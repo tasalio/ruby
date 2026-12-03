@@ -21,7 +21,11 @@ module Tasalio
                   release: "TASALIO_RELEASE", environment: "TASALIO_ENVIRONMENT", service: "TASALIO_SERVICE",
                   traces_sample_rate: "TASALIO_TRACES_SAMPLE_RATE" }.freeze
     RELEASE_ENV = %w[TASALIO_RELEASE VERCEL_GIT_COMMIT_SHA CF_PAGES_COMMIT_SHA RENDER_GIT_COMMIT RAILWAY_GIT_COMMIT_SHA
-                     FLY_IMAGE_REF HEROKU_SLUG_COMMIT KAMAL_VERSION GITHUB_SHA CI_COMMIT_SHA].freeze
+                     HEROKU_SLUG_COMMIT HEROKU_BUILD_COMMIT SOURCE_VERSION KAMAL_VERSION GITHUB_SHA
+                     CI_MERGE_REQUEST_SOURCE_BRANCH_SHA CI_COMMIT_SHA BITBUCKET_COMMIT CIRCLE_SHA1 BUILD_SOURCEVERSION
+                     CODEBUILD_RESOLVED_SOURCE_VERSION AWS_COMMIT_ID BUILDKITE_COMMIT DRONE_COMMIT_SHA SEMAPHORE_GIT_SHA
+                     CIRRUS_CHANGE_IN_REPO CM_COMMIT GIT_CLONE_COMMIT_HASH TRAVIS_PULL_REQUEST_SHA COMMIT_REF GIT_COMMIT
+                     BUILD_VCS_NUMBER].freeze
     CALLABLE = %i[before_send before_track before_breadcrumb before_send_log before_send_span logger transport].freeze
     NOISE = ["ResizeObserver loop limit exceeded", "ResizeObserver loop completed with undelivered notifications",
              "Script error.", "Non-Error promise rejection captured", "Non-Error exception captured"].freeze
@@ -542,7 +546,7 @@ module Tasalio
         say(:error, "Tasalio has no key: set TASALIO_KEY or pass key:. Nothing will be sent.", :no_key)
         :inert
       else
-        @options[:release] ||= RELEASE_ENV.lazy.filter_map { |n| env[n] unless env[n].to_s.empty? }.first
+        @options[:release] ||= release_from(env)
         @options[:host] = @options[:host].chomp("/")
         @otlp = !@options[:key].start_with?("tsl_pk_")
         say(:warn, "a public key (tsl_pk_) sends errors and events only; logs and traces need the secret key (tsl_sk_)", :public_key) unless @otlp
@@ -551,6 +555,22 @@ module Tasalio
         @config.report_on_exception = false
         :on
       end
+    end
+
+    # Section 1: the first set variable; an empty one, or one holding its own name (an unexpanded template), is skipped.
+    def release_from(env)
+      RELEASE_ENV.each do |name|
+        value = env[name]
+        value = pull_request_head(env) || value if name == "GITHUB_SHA" && env["GITHUB_EVENT_NAME"].to_s.start_with?("pull_request")
+        return value unless value.to_s.empty? || value == name
+      end
+      nil
+    end
+
+    def pull_request_head(env)
+      JSON.parse(File.read(env["GITHUB_EVENT_PATH"].to_s)).dig("pull_request", "head", "sha")
+    rescue StandardError
+      nil
     end
 
     def remote_config

@@ -150,7 +150,7 @@ Pass them to `Tasalio.init`. An option in code wins over its environment variabl
 | `host` | `TASALIO_HOST` | `https://in.tasalio.com` | |
 | `enabled` | `TASALIO_ENABLED` | `true` | |
 | `debug` | `TASALIO_DEBUG` | `false` | Logs every drop, hold and response |
-| `release` | `TASALIO_RELEASE` | detected | From `KAMAL_VERSION`, `HEROKU_SLUG_COMMIT`, `RENDER_GIT_COMMIT`, `FLY_IMAGE_REF`, `GITHUB_SHA` and others |
+| `release` | `TASALIO_RELEASE` | detected | The commit your host or CI sets: `KAMAL_VERSION`, `HEROKU_SLUG_COMMIT`, `RENDER_GIT_COMMIT`, `GITHUB_SHA` (the head commit on pull requests), `CI_COMMIT_SHA`, `CIRCLE_SHA1` and others |
 | `environment` | `TASALIO_ENVIRONMENT` | `Rails.env`, else `production` | |
 | `service` | `TASALIO_SERVICE` | the Rails app's name | `service.name` on logs and spans |
 | `errors`, `events`, `logs`, `traces` | | `true` | Turn one product off |

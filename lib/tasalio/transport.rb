@@ -172,12 +172,12 @@ module Tasalio
 
       after_fork
       deadline = now + timeout
-      @send_lock.synchronize do
+      sending(deadline) do
         @deadline = deadline
         targets = @lock.synchronize { queued }
         ok = true
         loop do
-          break if @stopped
+          break if @stopped || now >= deadline
 
           pending = @lock.synchronize { targets & queued }
           break if pending.empty?
@@ -197,8 +197,23 @@ module Tasalio
             items.each_slice(MAX_ITEMS[endpoint]) { |chunk| ok = false if deliver(endpoint, chunk) == false }
           end
         end
-        send_report unless @stopped
+        send_report unless @stopped || now >= deadline
         ok && !@stopped && (@lock.synchronize { targets & queued }).empty?
+      end
+    end
+
+    # The sender's lock, waited for no longer than the deadline: a request stuck in the background never holds a
+    # flush or close past its budget.
+    def sending(deadline)
+      until @send_lock.try_lock
+        return false if now >= deadline
+
+        sleep(0.005)
+      end
+      begin
+        yield
+      ensure
+        @send_lock.unlock
       end
     end
 
@@ -278,6 +293,8 @@ module Tasalio
 
     # false when a record was refused for good; nil when some are kept for later.
     def deliver(endpoint, chunk, gzip: @gzip)
+      return nil if now >= @deadline # a 413 split or a retry never runs past the flush's budget
+
       report = GOVERNS.key?(endpoint) ? @reports.dup : {}
       json = body_for(endpoint, chunk, report)
       return split(endpoint, chunk) if json.bytesize > MAX_BYTES
@@ -422,6 +439,12 @@ module Tasalio
 
     # A heartbeat ping goes once, in order, and is never retried (section 11).
     def ping(item)
+      return false if now >= @deadline
+
+      send_ping(item)
+    end
+
+    def send_ping(item)
       status, = request("POST", item.data["path"], { "Content-Type" => "text/plain" }, item.data["body"], @deadline)
       return true if (200..299).cover?(status)
 
