@@ -1,0 +1,386 @@
+# frozen_string_literal: true
+
+require "json"
+require "net/http"
+require "stringio"
+require "time"
+require "zlib"
+
+module Tasalio
+  # The queue and the one background sender of a client. spec/fixtures/responses.json is its state machine.
+  class Transport
+    ENDPOINTS = { event: "/v1/batch", identify: "/v1/batch", error: "/v1/errors", log: "/v1/logs", span: "/v1/traces" }.freeze
+    GOVERNS = { "/v1/batch" => %w[event identify], "/v1/errors" => %w[error] }.freeze
+    MAX_ITEMS = { "/v1/batch" => 1000, "/v1/errors" => 50, "/v1/logs" => 1000, "/v1/traces" => 1000 }.freeze
+    MAX_BYTES = 5_242_880
+    SIX_HOURS = 21_600
+    MAX_ATTEMPTS = 10
+    MONTHLY = %w[monthly_cap_exceeded monthly_error_cap_exceeded project_monthly_cap_exceeded
+                 project_monthly_error_cap_exceeded].freeze
+
+    Item = Struct.new(:category, :data, :attempts, :next_at)
+
+    attr_reader :responses
+
+    def self.decide(endpoint, status, headers, body, now = Time.now)
+      h = (headers || {}).to_h { |k, v| [k.to_s.downcase, Array(v).first.to_s] }
+      code = (Hash === body && (body["error"] || body["message"])).to_s
+      otlp = !GOVERNS.key?(endpoint)
+      after = retry_after(h["retry-after"], now)
+      case status
+      when 200..299 then { action: :drop, code: "ok" }
+      when 300..399 then { action: :shutdown, code: "redirect" }
+      when 400 then code.match?(/gzip/i) ? { action: :degrade, degrade: :disable_gzip, code: code } : { action: :drop, invalid: true, code: code }
+      when 401 then { action: :shutdown, code: code }
+      when 403 then otlp ? { action: :drop, invalid: true, code: code } : { action: :shutdown, code: code }
+      when 413 then { action: :split, code: code }
+      when 429
+        return { action: :retry, wait: after, code: code } if otlp
+
+        governed = GOVERNS[endpoint]
+        secs, named = categories(h["x-ratelimit-categories"])
+        cats = named & governed
+        secs = nil if cats.empty?
+        cats = governed if cats.empty?
+        wait = secs&.positive? ? secs : after
+        billing = MONTHLY.include?(code)
+        wait = [wait || SIX_HOURS, SIX_HOURS].min if billing
+        { action: :hold, wait: wait, categories: cats, billing: billing, code: code }
+      when 0, 500..599
+        return { action: :drop, invalid: true, code: code } if otlp && ![0, 502, 503, 504].include?(status)
+
+        { action: :retry, wait: after, code: code }
+      else { action: :drop, invalid: true, code: code }
+      end
+    end
+
+    def self.retry_after(value, now)
+      return nil if value.nil? || value.empty?
+      return value.to_i if value.match?(/\A\d+\z/)
+
+      [(Time.httpdate(value) - now).ceil, 0].max
+    rescue ArgumentError
+      nil
+    end
+
+    def self.categories(value)
+      return [nil, []] if value.nil?
+
+      secs, cats = value.split(",").first.to_s.split(":", 2)
+      [secs.to_s.empty? ? nil : secs.to_i, cats.to_s.split(";").map(&:strip)]
+    end
+
+    def self.http(method, url, headers, body, timeout)
+      uri = URI(url)
+      was = Thread.current[:tasalio_internal]
+      Thread.current[:tasalio_internal] = true
+      http = Net::HTTP.new(uri.host, uri.port)
+      http.use_ssl = uri.scheme == "https"
+      http.open_timeout = http.read_timeout = http.write_timeout = timeout
+      req = (method == "GET" ? Net::HTTP::Get : Net::HTTP::Post).new(uri)
+      headers.each { |k, v| req[k] = v }
+      req.body = body if body
+      res = http.start { http.request(req) }
+      [res.code.to_i, res.each_header.to_h, res.body.to_s]
+    ensure
+      Thread.current[:tasalio_internal] = was
+    end
+
+    def initialize(client)
+      @client = client
+      @opts = client.options
+      @send = @opts[:transport] || self.class.method(:http)
+      @gzip = true
+      @responses = {}
+      reset
+    end
+
+    def reset
+      @pid = Process.pid
+      @queue = []
+      @holds = {}
+      @strikes = Hash.new(0)
+      @reports = Hash.new(0)
+      @lock = Mutex.new
+      @cv = ConditionVariable.new
+      @send_lock = Mutex.new
+      @close_lock = Mutex.new
+      @thread = nil
+    end
+
+    def after_fork
+      reset if Process.pid != @pid
+    end
+
+    def push(category, data)
+      after_fork
+      core = !%i[log span].include?(category)
+      @lock.synchronize do
+        if core ? @queue.count { |i| !%i[log span].include?(i.category) } >= @opts[:max_queue_size] : @queue.count { |i| i.category == category } >= @opts[:max_queue_size]
+          victim = if core
+                     @queue.find { |i| %i[event identify].include?(i.category) } || @queue.find { |i| i.category == :error }
+                   else
+                     @queue.find { |i| i.category == category }
+                   end
+          if victim
+            @queue.delete(victim)
+            count("queue_overflow", victim.category)
+          end
+        end
+        @queue << Item.new(category, data, 0, 0.0)
+        @cv.signal if @queue.size >= @opts[:flush_at]
+      end
+      start
+    end
+
+    def count(reason, category, quantity = 1)
+      @reports[[reason, category.to_s]] += quantity
+      @client.debug("dropped #{quantity} #{category} (#{reason})")
+    end
+
+    def kick
+      @lock.synchronize { @cv.signal }
+      start
+    end
+
+    def flush(timeout)
+      return false if @stopped
+
+      after_fork
+      deadline = now + timeout
+      @send_lock.synchronize do
+        @deadline = deadline
+        targets = @lock.synchronize { @queue.dup }
+        ok = true
+        loop do
+          break if @stopped
+
+          pending = @lock.synchronize { targets & @queue }
+          break if pending.empty?
+
+          t = now
+          ready = pending.select { |i| i.next_at <= t && !held?(i.category, t) }
+          if ready.empty?
+            wake = pending.map { |i| [i.next_at, @holds[i.category.to_s] || 0].max }.min
+            break if wake > deadline
+
+            sleep(wake - t)
+            next
+          end
+          ready.group_by { |i| ENDPOINTS[i.category] }.each do |endpoint, items|
+            items.each_slice(MAX_ITEMS[endpoint]) { |chunk| ok = false if deliver(endpoint, chunk) == false }
+          end
+        end
+        send_report unless @stopped
+        ok && !@stopped && (@lock.synchronize { targets & @queue }).empty?
+      end
+    end
+
+    def close(timeout)
+      @close_lock.synchronize do
+        return @closed unless @closed.nil?
+
+        ok = flush(timeout)
+        @lock.synchronize do
+          @queue.group_by(&:category).each { |cat, items| count("send_error", cat, items.size) }
+          @queue.clear
+          @cv.signal
+        end
+        @closed = ok
+      end
+    end
+
+    def stopped?
+      @stopped
+    end
+
+    def request(method, path, headers, body, deadline = nil)
+      timeout = @opts[:request_timeout_ms] / 1000.0
+      timeout = [[deadline - now, 0.05].max, timeout].min if deadline
+      @send.call(method, @opts[:host] + path, headers, body, timeout)
+    end
+
+    private
+
+    def now
+      Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    end
+
+    def held?(category, t)
+      (@holds[category.to_s] || 0) > t
+    end
+
+    def start
+      return if @thread&.alive? || !@closed.nil?
+
+      @thread = Thread.new { run }
+      @thread.report_on_exception = false
+    rescue ThreadError
+      nil
+    end
+
+    def run
+      Thread.current[:tasalio_internal] = true
+      interval = @opts[:flush_interval_ms] / 1000.0
+      while @closed.nil?
+        @lock.synchronize { @cv.wait(@lock, interval) }
+        break unless @closed.nil?
+
+        begin
+          flush(@opts[:shutdown_timeout_ms] / 1000.0)
+        rescue StandardError => e
+          @client.say(:warn, "the background send failed: #{e.class}: #{e.message}", :sender)
+        end
+      end
+    end
+
+    def body_for(endpoint, chunk, report)
+      body = case endpoint
+             when "/v1/batch"
+               { "batch" => chunk.select { |i| i.category == :event }.map(&:data),
+                 "identify" => chunk.select { |i| i.category == :identify }.map(&:data) }
+             when "/v1/errors" then { "errors" => chunk.map(&:data) }
+             when "/v1/logs"
+               { "resourceLogs" => [{ "resource" => @client.resource, "scopeLogs" => [{ "scope" => @client.otel_scope, "logRecords" => chunk.map(&:data) }] }] }
+             else
+               { "resourceSpans" => [{ "resource" => @client.resource, "scopeSpans" => [{ "scope" => @client.otel_scope, "spans" => chunk.map(&:data) }] }] }
+             end
+      body["client_report"] = { "discarded" => report.map { |(r, c), q| { "reason" => r, "category" => c, "quantity" => q } } } unless report.empty?
+      body
+    end
+
+    # false when a record was refused for good; nil when some are kept for later.
+    def deliver(endpoint, chunk, gzip: @gzip)
+      report = GOVERNS.key?(endpoint) ? @reports.dup : {}
+      json = JSON.generate(body_for(endpoint, chunk, report))
+      return split(endpoint, chunk) if json.bytesize > MAX_BYTES
+
+      status, headers, raw = post(endpoint, json, gzip)
+      body = parse(raw)
+      @responses[endpoint] = [status, body]
+      d = self.class.decide(endpoint, status, headers, body)
+      @client.debug("#{endpoint} answered #{status} #{d[:code]}")
+      case d[:action]
+      when :drop
+        commit(report) if (200..299).cover?(status)
+        resolve(chunk)
+        if d[:invalid]
+          chunk.each { |i| count("invalid", i.category) }
+          @client.say(:warn, "#{endpoint} refused a batch (#{status} #{d[:code]}); it was dropped", :"refused#{endpoint}")
+          return false
+        end
+        accepted(endpoint, chunk, body)
+      when :retry
+        retry_later(chunk, d[:wait])
+      when :hold
+        d[:categories].each do |cat|
+          @strikes[cat] += 1
+          @holds[cat] = now + (d[:wait] || backoff(@strikes[cat]))
+        end
+        @client.say(:warn, "Tasalio's monthly cap is reached; sending resumes when it is raised or resets", :billing) if d[:billing]
+        nil
+      when :split then split(endpoint, chunk)
+      when :degrade
+        return false unless gzip
+
+        @gzip = false
+        deliver(endpoint, chunk, gzip: false)
+      when :shutdown
+        @stopped = true
+        @lock.synchronize do
+          @queue.group_by(&:category).each { |cat, items| count("send_error", cat, items.size) }
+          @queue.clear
+        end
+        @client.say(:error, "#{endpoint} answered #{status} #{d[:code]}; Tasalio stopped sending. Check the key and host.", :shutdown)
+        false
+      end
+    rescue JSON::GeneratorError, EncodingError
+      resolve(chunk)
+      chunk.each { |i| count("invalid", i.category) }
+      false
+    end
+
+    def post(endpoint, json, gzip)
+      headers = { "Content-Type" => "application/json", "X-Tasalio-Key" => @opts[:key] }
+      body = json
+      if gzip && json.bytesize > 1024
+        body = Zlib.gzip(json)
+        headers["Content-Encoding"] = "gzip"
+      end
+      request("POST", endpoint, headers, body, @deadline)
+    rescue StandardError, Timeout::Error => e
+      @client.debug("#{endpoint} failed: #{e.class}: #{e.message}")
+      [0, {}, ""]
+    end
+
+    def parse(raw)
+      raw.to_s.empty? ? nil : JSON.parse(raw)
+    rescue JSON::ParserError
+      nil
+    end
+
+    def accepted(endpoint, chunk, body)
+      @strikes.clear
+      return true unless Hash === body
+
+      %w[traits_dropped identify_ignored].each do |k|
+        @client.say(:warn, "#{endpoint} #{k}: #{JSON.generate(body[k])}", :"#{k}") if Array === body[k] && !body[k].empty?
+      end
+      @client.debug("#{endpoint} suppressed #{body["suppressed"]} and capped #{body["capped"]}") if body["suppressed"].to_i.positive? || body["capped"].to_i.positive?
+      rejected = Array(body["errors"]).select { |e| Hash === e }
+      return true if rejected.empty?
+
+      events = endpoint == "/v1/batch" ? chunk.select { |i| i.category == :event } : chunk
+      rejected.each { |e| count("invalid", (events[e["index"].to_i] || chunk.first).category) }
+      @client.say(:warn, "#{endpoint} rejected #{rejected.size} record(s): #{rejected.map { |e| e["code"] }.uniq.join(", ")}", :"rejected#{endpoint}")
+      false
+    end
+
+    def retry_later(chunk, wait)
+      t = now
+      chunk.each do |i|
+        i.attempts += 1
+        if i.attempts >= MAX_ATTEMPTS
+          resolve([i])
+          count("send_error", i.category)
+        else
+          i.next_at = t + [wait || 0, backoff(i.attempts)].max
+        end
+      end
+      nil
+    end
+
+    def split(endpoint, chunk)
+      if chunk.size == 1
+        resolve(chunk)
+        count("invalid", chunk[0].category)
+        return false
+      end
+      half = chunk.size / 2
+      [deliver(endpoint, chunk[0...half]), deliver(endpoint, chunk[half..])].include?(false) ? false : true
+    end
+
+    def resolve(items)
+      @lock.synchronize { @queue -= items }
+    end
+
+    def commit(report)
+      report.each do |k, q|
+        @reports[k] -= q
+        @reports.delete(k) unless @reports[k].positive?
+      end
+    end
+
+    def send_report
+      return if @reports.empty? || held?("event", now)
+
+      report = @reports.dup
+      status, = post("/v1/batch", JSON.generate(body_for("/v1/batch", [], report)), @gzip)
+      commit(report) if (200..299).cover?(status)
+    end
+
+    def backoff(attempt)
+      [0.5 * (2**(attempt - 1)), 300].min * (0.8 + (rand * 0.4))
+    end
+  end
+end

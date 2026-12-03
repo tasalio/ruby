@@ -1,0 +1,7 @@
+Gemfile.lock
+*.gem
+/tmp/
+e2e/apps/*/log/
+e2e/apps/*/tmp/
+e2e/apps/*/storage/
+e2e/apps/*/Gemfile.lock
