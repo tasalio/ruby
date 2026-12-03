@@ -14,6 +14,7 @@ require_relative "tasalio/client"
 require_relative "tasalio/middleware"
 
 module Tasalio
+  INIT = Mutex.new
   DEFAULT_INTEGRATIONS = %w[net_http uncaught rake warden sidekiq sidekiq_cron otel rails active_job action_cable solid_queue
                             rails_logger notifications].freeze
 
@@ -31,13 +32,15 @@ module Tasalio
     end
 
     def init(options = nil)
-      if @client
-        @client.say(:warn, "Tasalio.init was called twice; the first client is kept", :init_twice)
-        return @client
+      INIT.synchronize do
+        if @client
+          @client.say(:warn, "Tasalio.init was called twice; the first client is kept", :init_twice)
+          return @client
+        end
+        @client = Client.new(options, defaults)
+        install(@client)
+        @client
       end
-      @client = Client.new(options, defaults)
-      install(@client)
-      @client
     rescue StandardError => e
       default_logger.error("[tasalio] init failed: #{e.class}: #{Tasalio::Errors.message(e)}")
       @client

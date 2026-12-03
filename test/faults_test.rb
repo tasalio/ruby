@@ -164,6 +164,15 @@ class FaultsTest < Minitest::Test
     stub&.close
   end
 
+  def test_concurrent_init_builds_one_client
+    stub = Stub.new(:ok)
+    script = 'require "tasalio"; ids = 8.times.map { Thread.new { Tasalio.init(key: "tsl_sk_test", host: ARGV[0]).object_id } }.map(&:value); exit(ids.uniq.size)'
+    status, = ruby(script, stub.url)
+    assert_equal 1, status.exitstatus
+  ensure
+    stub&.close
+  end
+
   def test_a_crash_is_reported_and_the_process_still_dies
     stub = Stub.new(:ok)
     status, = ruby('require "tasalio"; Tasalio.init(key: "tsl_sk_test", host: ARGV[0]); raise "crashed"', stub.url)

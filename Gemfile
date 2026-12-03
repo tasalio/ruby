@@ -13,3 +13,4 @@ gem "sqlite3", ">= 1.4"
 gem "sidekiq", ENV["SIDEKIQ_VERSION"].to_s.empty? ? ">= 7" : ENV["SIDEKIQ_VERSION"]
 gem "sidekiq-cron", ENV["SIDEKIQ_CRON_VERSION"].to_s.empty? ? ">= 1.12" : ENV["SIDEKIQ_CRON_VERSION"]
 gem "warden"
+gem "tzinfo-data", platforms: %i[windows jruby]
