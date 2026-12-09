@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.1
+
+### Behaviour
+
+- Errors carry only the accept, accept-language, content-length, content-type, host, referer and user-agent request headers. With `send_default_pii` every header is sent, and any whose name holds auth, key, token, secret, signature, cookie or the like is `[Filtered]`. Before, an app's own secret headers (`X-Tasalio-Key`, signature headers) and visitor IPs (`X-Forwarded-For`, `CF-Connecting-IP`) left with every error.
+- A request span's `url.path` and name, and an error's request URL, carry the route template, else the path with ids, emails and tokens reduced to `*`. Net::HTTP span URLs and the referer lose their query and are reduced the same way.
+- Implements Tasalio SDK spec 1.3.0.
+
 ## 0.1.0
 
 ### Behaviour
