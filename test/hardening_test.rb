@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative "helper"
+require "open3"
 require "rake"
 require "sidekiq"
 require "sidekiq-cron"
@@ -163,6 +164,16 @@ class HardeningTest < Minitest::Test
     end
     klass.prepend(Tasalio::Sidekiq::CronJob)
     assert_equal [1, 5, "nightly"], klass.new.enque!(1, at: 5)
+  end
+
+  def test_the_readme_self_test_line_exits_1_and_says_why_when_nothing_is_sent
+    [{ "TASALIO_KEY" => nil }, { "TASALIO_KEY" => "tsl_sk_test", "TASALIO_ENABLED" => "false" }].each do |env|
+      out, err, status = Open3.capture3(env, RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), "-rtasalio",
+                                        "-e", "Tasalio.init; exit Tasalio.client.self_test")
+      assert_equal "Tasalio is not sending: it has no key or is disabled.\n", out
+      assert_equal 1, status.exitstatus
+      refute_includes err, "Error"
+    end
   end
 
   def test_release_detection_follows_the_spec_order

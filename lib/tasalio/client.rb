@@ -524,7 +524,7 @@ module Tasalio
 
     # Runs a small send of every kind and prints what the server answered (rails tasalio:test).
     def self_test(out = $stdout)
-      return out.puts("Tasalio is not sending: it has no key or is disabled.") unless active?
+      return out.puts("Tasalio is not sending: it has no key or is disabled.") || false unless active?
 
       capture_message("Tasalio test error from #{@options[:service] || "ruby"}", "error")
       track("tasalio_test")
