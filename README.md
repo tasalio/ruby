@@ -165,7 +165,7 @@ If the app already runs the OpenTelemetry SDK (`OpenTelemetry::SDK.configure` in
 ## Troubleshooting
 
 - `TASALIO_DEBUG=1` (or `debug: true`) logs every drop with its reason, every hold and retry, and every answer from the server. Without it the SDK logs each problem once a minute at most, and never raises into your code.
-- `bin/rails tasalio:test` sends an error, an event, a log and a span and prints each answer. Outside Rails: `TASALIO_KEY=tsl_sk_… ruby -rtasalio -e 'Tasalio.init; exit Tasalio.client.self_test'`. Both exit 1 when one was refused or not sent, or when Tasalio is switched off or has no key, and say which. A signal you switched off (`logs: false`) is printed as off and does not fail them.
+- `bin/rails tasalio:test` sends an error, an event, a log and a span and prints each answer. Outside Rails: `TASALIO_KEY=tsl_sk_… ruby -rtasalio -e 'Tasalio.init; exit Tasalio.client.self_test'`. Both exit 1 when one was refused or not sent, or when Tasalio is switched off or has no key, and say which. A signal switched off, by you (`logs: false`) or in the project's settings, is printed as off and does not fail them.
 - Another gem patches `Net::HTTP` with `alias_method` and the two loop: `disabled_integrations: ["net_http"]`.
 - A proxy: `HTTPS_PROXY` and `NO_PROXY` are honoured. A corporate CA: point `SSL_CERT_FILE` at its bundle. The SDK writes nothing to disk, so a read-only filesystem or a missing home directory is fine.
 
