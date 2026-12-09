@@ -191,7 +191,7 @@ class RailsTest < Minitest::Test
       Tasalio::Generators::InstallGenerator.start([], destination_root: dir, quiet: true)
       body = File.read(File.join(dir, "config/initializers/tasalio.rb"))
       assert_includes body, 'Tasalio.init('
-      assert_includes body, 'ENV["TASALIO_KEY"]'
+      assert_includes body, 'ENV["TASALIO_KEY"].presence || Rails.application.credentials'
     end
   end
 end

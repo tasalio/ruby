@@ -14,7 +14,7 @@ module Tasalio
           #   tasalio:
           #     key: tsl_sk_...
           Tasalio.init(
-            key: ENV["TASALIO_KEY"] || Rails.application.credentials.dig(:tasalio, :key),
+            key: ENV["TASALIO_KEY"].presence || Rails.application.credentials.dig(:tasalio, :key),
             enabled: !Rails.env.test?,
             # Solid Queue recurring task keys (config/recurring.yml) or sidekiq-cron job names, to heartbeat tokens:
             # heartbeats: { "nightly_cleanup" => ENV["TASALIO_HEARTBEAT_NIGHTLY_CLEANUP"] },
