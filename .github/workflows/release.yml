@@ -1,0 +1,29 @@
+name: Release
+# Started by hand on main: `rake release` tags v<version>, pushes the tag and publishes the gem with
+# RubyGems trusted publishing. The first push goes through a pending publisher and needs
+# vars.RUBYGEMS_OWNER, the id of the owning RubyGems account.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rubygems:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: rubygems
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: ruby
+          bundler-cache: true
+      - uses: rubygems/release-gem@v1
+        with:
+          owner: ${{ vars.RUBYGEMS_OWNER }}
