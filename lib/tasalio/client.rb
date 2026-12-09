@@ -413,7 +413,7 @@ module Tasalio
         @transport.count("queue_overflow", :span)
         return
       end
-      @spans.clear if @spans.size > 10_000 # ponytail: forgets old traces wholesale; an LRU if a process runs 10k traces at once
+      @spans.clear if @spans.size > 10_000 # every trace's count is forgotten at once: a trace still open may then pass MAX_SPANS
       data = hook(:before_send_span, data, :span)
       @transport.push(:span, data) if data
     end
