@@ -144,7 +144,7 @@ Pass them to `Tasalio.init`. An option in code wins over its environment variabl
 | `flush_at`, `flush_interval_ms` | | `100`, `5000` | |
 | `max_queue_size` | | `1000` | Events go before errors |
 | `request_timeout_ms`, `shutdown_timeout_ms` | | `10000`, `2000` | |
-| `send_default_pii` | | `false` | `true` keeps `Authorization` and `Cookie` headers on errors |
+| `send_default_pii` | | `false` | `true` sends every request header on errors, not only accept, accept-language, content-length, content-type, host, referer and user-agent; values of auth, key, token, cookie and similar headers stay `[Filtered]` |
 | `redacted_keys` | | `[]` | Added to the built-in list (`password`, `token`, `secret`, `auth`, `session`, `cookie`, `card` …) and, in Rails, your `filter_parameters` (not applied to event properties) |
 | `ignore_errors` | | `[]` | Strings (substring), regexps or exception classes |
 | `before_send`, `before_track`, `before_breadcrumb`, `before_send_log`, `before_send_span` | | none | Return the record, changed or not, or `nil` to drop it |

@@ -2,7 +2,7 @@
 
 require_relative "helper"
 
-# The table fixtures: the transport's response decisions, trait parsing and deterministic sampling.
+# The table fixtures: the transport's response decisions, trait parsing, deterministic sampling and privacy.
 class TablesTest < Minitest::Test
   FIXTURES = File.expand_path("../spec/fixtures", __dir__)
 
@@ -32,6 +32,17 @@ class TablesTest < Minitest::Test
       assert_equal out["setOnce"], once.transform_values { |v| JSON.generate(v) }
       assert_equal out["unset"], unset
       assert_equal out["drops"].sort_by(&:to_s), drops.sort_by(&:to_s)
+    end
+  end
+
+  cases("privacy").each do |c|
+    define_method("test_privacy: #{c["name"]}") do
+      got = case c["kind"]
+            when "headers" then Tasalio::Normalize.headers(c["in"], c["sendDefaultPii"], Tasalio::Normalize::REDACTED + c.fetch("redactedKeys", []))
+            when "path" then Tasalio::Normalize.path(c["in"])
+            else Tasalio::Normalize.url(c["in"])
+            end
+      assert_equal c["out"], got
     end
   end
 

@@ -359,10 +359,9 @@ module Tasalio
       span = nil
       guard(:outgoing) do
         host = Normalize.text(http.address, 255)
-        path = Normalize.text(req.path.to_s.split("?").first, 2048)
-        url = "#{http.use_ssl? ? "https" : "http"}://#{host}#{[80, 443].include?(http.port) ? "" : ":#{http.port}"}#{path}"
+        url = "#{http.use_ssl? ? "https" : "http"}://#{host}#{[80, 443].include?(http.port) ? "" : ":#{http.port}"}#{req.path}"
         target = targeted?(host, url)
-        span = child_span(req.method.to_s, "kind" => :client, "attributes" => { "http.request.method" => req.method.to_s, "url.full" => url, "server.address" => host }) if traced?
+        span = child_span(req.method.to_s, "kind" => :client, "attributes" => { "http.request.method" => req.method.to_s, "url.full" => Normalize.text(Normalize.url(url), 2048), "server.address" => host }) if traced?
         if target
           scope = current
           trace, span_id = ids(scope)
@@ -900,13 +899,15 @@ module Tasalio
       Span.new(self, env["REQUEST_METHOD"].to_s, kind: :server, trace_id: scope.trace_id, parent_id: scope.parent_span_id,
                                                  sampled: scope.sampled,
                                                  attributes: { "http.request.method" => env["REQUEST_METHOD"].to_s,
-                                                               "url.path" => env["PATH_INFO"].to_s,
+                                                               "url.path" => Normalize.path(env["PATH_INFO"]),
                                                                "server.address" => (env["HTTP_HOST"] || env["SERVER_NAME"]).to_s.split(":").first })
     end
 
     def end_server_span(span, env, status)
       route = route_of(env)
-      span.name = [env["REQUEST_METHOD"], route || env["PATH_INFO"]].join(" ")
+      path = route || Normalize.path(env["PATH_INFO"])
+      span.name = "#{env["REQUEST_METHOD"]} #{path}"
+      span.set_attribute("url.path", path)
       span.set_attribute("http.route", route) if route
       span.set_attribute("http.response.status_code", status)
       span.error! if status >= 500
@@ -937,13 +938,12 @@ module Tasalio
       req = {}
       if Hash === env
         req["method"] = env["REQUEST_METHOD"]
-        req["url"] = "#{env["rack.url_scheme"]}://#{env["HTTP_HOST"] || env["SERVER_NAME"]}#{env["SCRIPT_NAME"]}#{env["PATH_INFO"]}"
         req["route"] = route_of(env)
+        req["url"] = "#{env["rack.url_scheme"]}://#{env["HTTP_HOST"] || env["SERVER_NAME"]}#{env["SCRIPT_NAME"]}#{req["route"] || Normalize.path(env["PATH_INFO"])}"
         params = env["action_dispatch.request.path_parameters"]
         req["controller"], req["action"] = params[:controller], params[:action] if Hash === params
-        headers = env.select { |k, _| String === k && k.start_with?("HTTP_") }.to_h { |k, v| [k.delete_prefix("HTTP_").downcase.tr("_", "-"), v] }
-        headers.reject! { |k, _| %w[authorization cookie set-cookie].include?(k) } unless @options[:send_default_pii]
-        req["headers"] = headers
+        headers = env.select { |k, _| String === k && (k.start_with?("HTTP_") || %w[CONTENT_TYPE CONTENT_LENGTH].include?(k)) }
+        req["headers"] = Normalize.headers(headers.to_h { |k, v| [k.delete_prefix("HTTP_").downcase.tr("_", "-"), v] }, @options[:send_default_pii], @redact)
       end
       req.merge!(given.transform_keys(&:to_s)) if Hash === given
       Normalize.copy(req.compact, redact: @redact, depth: 3, bytes: 1024)

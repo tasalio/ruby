@@ -89,7 +89,7 @@ class RailsTest < Minitest::Test
   end
 
   def test_request_error_is_reported_once_with_route_controller_and_user
-    response = get("/things/bad?uid=7")
+    response = get("/things/bad?uid=7", "HTTP_USER_AGENT" => "ua", "HTTP_X_API_KEY" => "k1", "HTTP_CF_CONNECTING_IP" => "203.0.113.7")
     assert_equal 500, response.status
     assert Tasalio.flush
     errors = RECORDER.items("/v1/errors", "errors")
@@ -98,6 +98,9 @@ class RailsTest < Minitest::Test
     assert_equal({ "type" => "framework", "handled" => false, "synthetic" => false }, e["mechanism"])
     assert_equal "7", e["user_id"]
     assert_equal "/things/:id", e.dig("request", "route")
+    assert e.dig("request", "url").end_with?("/things/:id"), e["request"].inspect
+    assert_equal "ua", e.dig("request", "headers", "user-agent")
+    assert_empty e.dig("request", "headers").keys & %w[x-api-key cf-connecting-ip], e["request"].inspect
     assert_equal "rails_test/things", e.dig("request", "controller")
     assert_equal "/things/:id", e.dig("context", "$route")
     assert_equal ["acme", "[Filtered]"], [e.dig("context", "tenant"), e.dig("context", "card_pin")], "Rails.error context, filter_parameters"
@@ -113,6 +116,7 @@ class RailsTest < Minitest::Test
     refute_nil log, RECORDER.logs.map { |l| l["body"] }.inspect
     server = RECORDER.spans.find { |s| s["kind"] == 2 }
     assert_equal "GET /things/:id", server["name"]
+    assert_equal "/things/:id", server["attributes"].find { |a| a["key"] == "url.path" }.dig("value", "stringValue")
     assert_equal log["traceId"], server["traceId"]
     sql = RECORDER.spans.find { |s| s["attributes"].any? { |a| a["key"] == "db.query.text" } }
     text = sql["attributes"].find { |a| a["key"] == "db.query.text" }.dig("value", "stringValue")

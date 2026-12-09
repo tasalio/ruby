@@ -90,6 +90,33 @@ module Tasalio
       end
     end
 
+    SAFE_HEADERS = %w[accept accept-language content-length content-type host referer user-agent].freeze
+    SECRET_HEADER = /auth|token|secret|password|passwd|pwd|key|jwt|bearer|sso|saml|csrf|xsrf|credential|session|sid|identity|signature|cookie/
+    ID_SEGMENT = /\A(?:[0-9]+|.*@.*|(?=.{16}).*[0-9].*|(?=.{16})[0-9a-fA-F-]+)\z/m
+
+    def headers(headers, pii, redact)
+      headers.each_with_object({}) do |(key, value), out|
+        name = key.to_s.downcase
+        next unless String === value && (pii || SAFE_HEADERS.include?(name)) && out.size < 50
+
+        out[key] = if SECRET_HEADER.match?(name) || redacted?(name, redact) then FILTERED
+                   elsif name == "referer" then url(value)
+                   else value
+                   end
+      end
+    end
+
+    def path(path)
+      path.to_s.split(/[?#]/, 2).first.to_s.split("/", -1).map do |s|
+        ID_SEGMENT.match?(s.b.gsub(/%(\h\h)/) { $1.hex.chr }.force_encoding(Encoding::UTF_8).scrub) ? "*" : s
+      end.join("/")
+    end
+
+    def url(url)
+      scheme, authority, rest = %r{\A([a-z][a-z0-9+.-]*:)?(//[^/?#]*)?(.*)\z}im.match(text(url, 8192)).captures
+      "#{scheme}#{authority&.sub(%r{\A//.*@}m, "//")}#{path(rest)}"
+    end
+
     def words(key) = key.gsub(/([a-z0-9])([A-Z])|([A-Z])([A-Z][a-z])/, '\1\3 \2\4').downcase.scan(/[^\s_.-]+/)
 
     # nil when the value is not a usable id (section 4.3).

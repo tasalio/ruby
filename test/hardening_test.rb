@@ -89,6 +89,26 @@ class HardeningTest < Minitest::Test
     assert_equal ["raw"], span["attributes"].map { |a| a["key"] }
   end
 
+  def test_a_rack_request_sends_seven_headers_a_reduced_path_and_a_reduced_outgoing_url
+    env = { "REQUEST_METHOD" => "GET", "PATH_INFO" => "/users/48213/orders", "QUERY_STRING" => "token=t", "rack.url_scheme" => "https",
+            "HTTP_HOST" => "app.test", "HTTP_USER_AGENT" => "ua", "CONTENT_TYPE" => "text/plain", "HTTP_X_API_KEY" => "k1",
+            "HTTP_CF_CONNECTING_IP" => "203.0.113.7", "HTTP_STRIPE_SIGNATURE" => "s" }
+    [[false, { "host" => "app.test", "user-agent" => "ua", "content-type" => "text/plain" }],
+     [true, { "host" => "app.test", "user-agent" => "ua", "content-type" => "text/plain", "x-api-key" => "[Filtered]",
+              "cf-connecting-ip" => "203.0.113.7", "stripe-signature" => "[Filtered]" }]].each do |pii, headers|
+      c, rec = client(send_default_pii: pii)
+      app = lambda do |_|
+        c.outgoing(Net::HTTP::Get.new("/bot123456:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw/send?chat_id=1"), Net::HTTP.new("api.test", 8443)) { Net::HTTPOK.new("1.1", "200", "OK") }
+        raise "rack boom"
+      end
+      assert_raises(RuntimeError) { Tasalio::Middleware.new(app, c).call(env.dup) }
+      assert c.flush
+      assert_equal ["https://app.test/users/*/orders", headers], rec.errors.first["request"].values_at("url", "headers")
+      attr = ->(kind, key) { rec.spans.find { |s| s["kind"] == kind }["attributes"].find { |a| a["key"] == key }.dig("value", "stringValue") }
+      assert_equal ["/users/*/orders", "http://api.test:8443/*/send"], [attr.(2, "url.path"), attr.(3, "url.full")]
+    end
+  end
+
   def test_one_record_that_is_not_json_does_not_drop_the_batch
     c, rec = client(before_send_log: ->(r) { r["bad"] = Float::NAN if r.dig("body", "stringValue") == "poison"; r })
     c.logger.info("fine 1")
