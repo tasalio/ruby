@@ -167,13 +167,33 @@ class HardeningTest < Minitest::Test
   end
 
   def test_the_readme_self_test_line_exits_1_and_says_why_when_nothing_is_sent
-    [{ "TASALIO_KEY" => nil }, { "TASALIO_KEY" => "tsl_sk_test", "TASALIO_ENABLED" => "false" }].each do |env|
+    { "the key is missing, set TASALIO_KEY" => { "TASALIO_KEY" => nil },
+      "Tasalio is switched off (enabled is false)" => { "TASALIO_KEY" => "tsl_sk_test", "TASALIO_ENABLED" => "false" } }.each do |why, env|
       out, err, status = Open3.capture3(env, RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), "-rtasalio",
                                         "-e", "Tasalio.init; exit Tasalio.client.self_test")
-      assert_equal "Tasalio is not sending: it has no key or is disabled.\n", out
+      assert_equal "nothing was sent: #{why}\n", out
       assert_equal 1, status.exitstatus
       refute_includes err, "Error"
     end
+  end
+
+  def test_the_self_test_answers_for_each_signal_that_is_on
+    c, = client(logs: false, traces_sample_rate: 0)
+    assert c.self_test(out = StringIO.new)
+    assert_equal ["error    /v1/errors  202 {}", "event    /v1/batch   202 {}", "log      off: the logs option is false",
+                  "span     /v1/traces  200 {}", "all accepted"], out.string.lines(chomp: true)
+
+    c, = client(key: "tsl_pk_test", traces: false, logger: Logger.new(IO::NULL))
+    refute c.self_test(out = StringIO.new)
+    assert_equal ["error    /v1/errors  202 {}", "event    /v1/batch   202 {}",
+                  "log      not sent: logs and spans need the secret key (tsl_sk_…)", "span     off: the traces option is false",
+                  "not everything was accepted; see the lines above"], out.string.lines(chomp: true)
+
+    refusing = ->(_method, url, *) { [url.end_with?("/v1/logs") ? 400 : 200, {}, "{}"] }
+    c, = client(transport: refusing, logger: Logger.new(IO::NULL))
+    refute c.self_test(out = StringIO.new)
+    assert_equal ["log      /v1/logs    400 {}", "span     /v1/traces  200 {}", "not everything was accepted; see the lines above"],
+                 out.string.lines(chomp: true)[2..]
   end
 
   def test_release_detection_follows_the_spec_order

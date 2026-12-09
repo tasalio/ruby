@@ -522,17 +522,35 @@ module Tasalio
       false
     end
 
-    # Runs a small send of every kind and prints what the server answered (rails tasalio:test).
+    # Runs a small send of every kind and prints what the server answered (rails tasalio:test). true when every signal
+    # that is on was accepted.
     def self_test(out = $stdout)
-      return out.puts("Tasalio is not sending: it has no key or is disabled.") || false unless active?
+      unless active?
+        why = if !@options[:enabled] then "Tasalio is switched off (enabled is false)"
+              elsif @options[:key].to_s.empty? then "the key is missing, set TASALIO_KEY"
+              else "run with TASALIO_DEBUG=1 to see why"
+              end
+        return out.puts("nothing was sent: #{why}") || false
+      end
 
       capture_message("Tasalio test error from #{@options[:service] || "ruby"}", "error")
       track("tasalio_test")
       @logger.info("Tasalio test log")
-      start_span("tasalio test span") { nil }
+      # Sampled whatever traces_sample_rate is: the test is of the setup, not of the rate.
+      with_scope(@root.fresh.tap { |scope| scope.sampled = true }) { start_span("tasalio test span") { nil } }
       ok = flush
-      @transport.responses.each { |path, (status, body)| out.puts("#{path}: #{status} #{JSON.generate(body)}") }
-      out.puts(ok ? "All accepted." : "Not everything was accepted; see above.")
+      { "error" => [:errors, "/v1/errors"], "event" => [:events, "/v1/batch"],
+        "log" => [:logs, "/v1/logs"], "span" => [:traces, "/v1/traces"] }.each do |signal, (option, path)|
+        status, body = @transport.responses[path]
+        line = if !@options[option] then "off: the #{option} option is false"
+               elsif status then "#{path.ljust(11)} #{status} #{JSON.generate(body)}"
+               else
+                 ok = false
+                 @otlp || %i[errors events].include?(option) ? "not sent; run with TASALIO_DEBUG=1 to see why" : "not sent: logs and spans need the secret key (tsl_sk_…)"
+               end
+        out.puts("#{signal.ljust(8)} #{line}")
+      end
+      out.puts(ok ? "all accepted" : "not everything was accepted; see the lines above")
       ok
     end
 
