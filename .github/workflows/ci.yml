@@ -53,21 +53,13 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: actions/checkout@v5
-        id: spec
-        continue-on-error: true
         with:
           repository: tasalio/spec
           path: .spec
-          token: ${{ secrets.SPEC_TOKEN || github.token }}
-      - name: Say why the rest is skipped
-        if: steps.spec.outcome != 'success'
-        run: echo "::warning::Could not check out tasalio/spec; add a SPEC_TOKEN secret that can read it."
       - uses: actions/setup-node@v5
-        if: steps.spec.outcome == 'success'
         with:
           node-version: 24
       - name: Vendored spec is current
-        if: steps.spec.outcome == 'success'
         run: .spec/bin/sync --check .
 
   sdk-apps-plan:
