@@ -13,5 +13,11 @@ Gem::Specification.new do |s|
   s.required_ruby_version = ">= 3.2"
   s.files = Dir["lib/**/*", "LICENSE", "README.md"]
   s.add_dependency "logger" # a bundled gem from Ruby 4.0
-  s.metadata = { "rubygems_mfa_required" => "true", "source_code_uri" => "https://github.com/tasalio/ruby" }
+  s.metadata = {
+    "rubygems_mfa_required" => "true",
+    "source_code_uri" => "https://github.com/tasalio/ruby",
+    "changelog_uri" => "https://github.com/tasalio/ruby/blob/main/CHANGELOG.md",
+    "bug_tracker_uri" => "https://github.com/tasalio/ruby/issues",
+    "documentation_uri" => "https://tasalio.com/docs/install/ruby",
+  }
 end
