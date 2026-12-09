@@ -42,6 +42,8 @@ module Tasalio
       @dedupe = {}
       @lock = Mutex.new
       @spans = Hash.new(0)
+      @project_off = []
+      @unsampled = false
       @scope_key = :"tasalio_scope_#{object_id}"
       @span_key = :"tasalio_span_#{object_id}"
       @options = { logger: Hash === options ? options[:logger] || options["logger"] : nil }
@@ -108,7 +110,7 @@ module Tasalio
 
         unit = event["user_id"] || event["device_id"]
         rate = @options[:event_sample_rate]
-        next drop(:sample_rate, :event) if (unit ? Normalize.fnv(unit) : rand) >= rate
+        next drop(:sample_rate, :event) if !@unsampled && (unit ? Normalize.fnv(unit) : rand) >= rate
 
         @transport.push(:event, event)
         nil
@@ -533,16 +535,20 @@ module Tasalio
         return out.puts("nothing was sent: #{why}") || false
       end
 
+      # What the project switched off is known before the test sends, and no sample rate holds its own signals back.
+      @config.join
+      @unsampled = true
       capture_message("Tasalio test error from #{@options[:service] || "ruby"}", "error")
       track("tasalio_test")
       @logger.info("Tasalio test log")
-      # Sampled whatever traces_sample_rate is: the test is of the setup, not of the rate.
-      with_scope(@root.fresh.tap { |scope| scope.sampled = true }) { start_span("tasalio test span") { nil } }
+      with_scope(@root.fresh) { start_span("tasalio test span") { nil } }
+      @unsampled = false
       ok = flush
       { "error" => [:errors, "/v1/errors"], "event" => [:events, "/v1/batch"],
         "log" => [:logs, "/v1/logs"], "span" => [:traces, "/v1/traces"] }.each do |signal, (option, path)|
         status, body = @transport.responses[path]
-        line = if !@options[option] then "off: the #{option} option is false"
+        line = if @project_off.include?(option) then "off: switched off in the project's settings"
+               elsif !@options[option] then "off: the #{option} option is false"
                elsif status then "#{path.ljust(11)} #{status} #{JSON.generate(body)}"
                else
                  ok = false
@@ -607,7 +613,10 @@ module Tasalio
         @state = :inert
       end
       (Hash === config["services"] ? config["services"] : {}).each do |product, on|
-        @options[product.to_sym] = false if on == false && %w[errors events logs traces].include?(product)
+        next unless on == false && %w[errors events logs traces].include?(product)
+
+        @options[product.to_sym] = false
+        @project_off << product.to_sym
       end
       %w[error_sample_rate event_sample_rate traces_sample_rate].each do |rate|
         @options[rate.to_sym] = [@options[rate.to_sym], config[rate]].min if Numeric === config[rate]
@@ -815,7 +824,7 @@ module Tasalio
       return drop(:event_processor, :error) || "" if NOISE.any? { |n| text.include?(n) } || ignored?(exceptions, exception ? Errors.causes(exception) : [])
 
       error = hook(:before_send, error, :error) or return ""
-      return drop(:sample_rate, :error) || "" if rand >= @options[:error_sample_rate]
+      return drop(:sample_rate, :error) || "" if !@unsampled && rand >= @options[:error_sample_rate]
       return drop(:deduplicated, :error) || "" if repeat?(text, error)
 
       @transport.push(:error, error) ? error["event_id"].to_s : ""
@@ -879,7 +888,7 @@ module Tasalio
       kind = KIND.key?(opts["kind"].to_s.to_sym) ? opts["kind"].to_s.to_sym : :internal
       attrs = Hash === opts["attributes"] ? opts["attributes"].transform_keys(&:to_s) : {}
       rate = @options[:traces_sample_rate]
-      sampled = traced? && (parent ? parent.sampled : (scope.sampled.nil? ? Normalize.fnv(trace) < rate : scope.sampled))
+      sampled = traced? && (parent ? parent.sampled : (scope.sampled.nil? ? @unsampled || Normalize.fnv(trace) < rate : scope.sampled))
       Span.new(self, name, kind: kind, trace_id: trace, parent_id: parent&.span_id || scope.parent_span_id,
                            sampled: sampled, attributes: attrs)
     end

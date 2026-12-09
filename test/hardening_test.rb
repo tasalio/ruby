@@ -178,7 +178,7 @@ class HardeningTest < Minitest::Test
   end
 
   def test_the_self_test_answers_for_each_signal_that_is_on
-    c, = client(logs: false, traces_sample_rate: 0)
+    c, = client(logs: false, error_sample_rate: 0, event_sample_rate: 0, traces_sample_rate: 0)
     assert c.self_test(out = StringIO.new)
     assert_equal ["error    /v1/errors  202 {}", "event    /v1/batch   202 {}", "log      off: the logs option is false",
                   "span     /v1/traces  200 {}", "all accepted"], out.string.lines(chomp: true)
@@ -194,6 +194,11 @@ class HardeningTest < Minitest::Test
     refute c.self_test(out = StringIO.new)
     assert_equal ["log      /v1/logs    400 {}", "span     /v1/traces  200 {}", "not everything was accepted; see the lines above"],
                  out.string.lines(chomp: true)[2..]
+
+    project = ->(_method, url, *) { [200, {}, url.end_with?("/v1/config") ? '{"services":{"traces":false}}' : "{}"] }
+    c, = client(transport: project)
+    assert c.self_test(out = StringIO.new)
+    assert_equal ["span     off: switched off in the project's settings", "all accepted"], out.string.lines(chomp: true)[3..]
   end
 
   def test_release_detection_follows_the_spec_order
