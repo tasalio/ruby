@@ -84,7 +84,7 @@ class HardeningTest < Minitest::Test
     assert Tasalio.flush
     names = RECORDER.spans.map { |s| s["name"] }
     assert_includes names, "caf�"
-    assert_includes names, "GET /caf�"
+    assert_includes names, "GET"
     span = RECORDER.spans.find { |s| s["name"] == "caf�" }
     assert_equal ["raw"], span["attributes"].map { |a| a["key"] }
   end

@@ -343,7 +343,7 @@ module Tasalio
     end
 
     def post(endpoint, json, gzip)
-      headers = { "Content-Type" => "application/json", "X-Tasalio-Key" => @opts[:key] }
+      headers = { "Content-Type" => "application/json", "Authorization" => "Bearer #{@opts[:key]}" }
       body = json
       if gzip && json.bytesize > 1024
         body = Zlib.gzip(json)

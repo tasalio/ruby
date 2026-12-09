@@ -598,7 +598,7 @@ module Tasalio
 
     def remote_config
       Thread.current[:tasalio_internal] = true
-      status, _, raw = @transport.request("GET", "/v1/config", { "X-Tasalio-Key" => @options[:key] }, nil)
+      status, _, raw = @transport.request("GET", "/v1/config", { "Authorization" => "Bearer #{@options[:key]}" }, nil)
       return unless status == 200
 
       config = JSON.parse(raw)
@@ -905,9 +905,8 @@ module Tasalio
 
     def end_server_span(span, env, status)
       route = route_of(env)
-      path = route || Normalize.path(env["PATH_INFO"])
-      span.name = "#{env["REQUEST_METHOD"]} #{path}"
-      span.set_attribute("url.path", path)
+      span.name = [env["REQUEST_METHOD"], route].compact.join(" ")
+      span.set_attribute("url.path", route || Normalize.path(env["PATH_INFO"]))
       span.set_attribute("http.route", route) if route
       span.set_attribute("http.response.status_code", status)
       span.error! if status >= 500
