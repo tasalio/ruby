@@ -55,7 +55,7 @@ module Tasalio
       status["message"] = Normalize.text(@message, 1024) if @message && @status == 2
       { "traceId" => @trace_id, "spanId" => @span_id, "parentSpanId" => @parent_id, "kind" => @kind,
         "name" => Normalize.text(@name, 1024), "startTimeUnixNano" => @start.to_s, "endTimeUnixNano" => Tasalio.nanos.to_s,
-        "attributes" => Tasalio.otlp_attributes(@attributes.merge(identity)), "status" => status }.compact
+        "attributes" => Tasalio.otlp_attributes(@client.span_attributes(@attributes.merge(identity))), "status" => status }.compact
     end
   end
 

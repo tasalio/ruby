@@ -89,6 +89,29 @@ class HardeningTest < Minitest::Test
     assert_equal ["raw"], span["attributes"].map { |a| a["key"] }
   end
 
+  def test_traits_tags_and_span_attributes_go_through_key_redaction
+    c, rec = client(redacted_keys: ["pin"])
+    c.identify("u-1", { "plan" => "pro", "api_token" => "t1", "pin" => "1234" }, { "first_secret" => "s1" })
+    c.set_tag("auth_token", "t2")
+    c.set_tag("pin", "1234")
+    c.capture_message("tagged", tags: { "session_key" => "t3", "region" => "eu" })
+    c.with_scope do |scope|
+      scope.session_id = "s-1"
+      c.start_span("work", attributes: { "api_key" => "k1", "db" => { "password" => "p" } }) do |span|
+        span.set_attribute("pin", "1234")
+        span.set_attribute("rows", 3)
+      end
+    end
+    assert c.flush
+    identify = rec.requests.find { |p, _| p == "/v1/batch" }[1]["identify"][0]
+    assert_equal({ "plan" => "pro", "api_token" => "[Filtered]", "pin" => "[Filtered]" }, identify["$set"])
+    assert_equal({ "first_secret" => "[Filtered]" }, identify["$set_once"])
+    assert_equal({ "auth_token" => "[Filtered]", "pin" => "[Filtered]", "session_key" => "[Filtered]", "region" => "eu" }, rec.errors.first["tags"])
+    attrs = rec.spans.first["attributes"].to_h { |a| [a["key"], a["value"].values.first] }
+    assert_equal({ "api_key" => "[Filtered]", "db" => '{"password":"[Filtered]"}', "pin" => "[Filtered]", "rows" => "3",
+                   "user.id" => "u-1", "session.id" => "s-1" }, attrs)
+  end
+
   def test_a_rack_request_sends_seven_headers_a_reduced_path_and_a_reduced_outgoing_url
     env = { "REQUEST_METHOD" => "GET", "PATH_INFO" => "/users/48213/orders", "QUERY_STRING" => "token=t", "rack.url_scheme" => "https",
             "HTTP_HOST" => "app.test", "HTTP_USER_AGENT" => "ua", "CONTENT_TYPE" => "text/plain", "HTTP_X_API_KEY" => "k1",

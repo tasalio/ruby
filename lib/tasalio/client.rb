@@ -32,6 +32,7 @@ module Tasalio
     MAX_SPANS = 1000
     DEDUPE_WINDOW = 2.0
     PLAIN = [String, Symbol, Numeric, TrueClass, FalseClass, NilClass, Hash, Array].freeze
+    IDENTITY = %w[user.id session.id device.id].freeze
 
     # redact filters errors, logs and spans; event_redact filters event properties (Rails filter_parameters stay out).
     attr_reader :options, :transport, :logger, :initial_tags, :initial_context, :redact, :event_redact, :root
@@ -444,6 +445,12 @@ module Tasalio
       @transport.push(:log, record)
     end
 
+    # Our identity attributes stay: session.id would match the key list.
+    def span_attributes(attributes)
+      ours = attributes.slice(*IDENTITY)
+      (Normalize.copy(attributes.except(*IDENTITY), redact: @redact, depth: 3, bytes: 4096) || {}).merge(ours)
+    end
+
     def resource
       @resource ||= { "attributes" => Tasalio.otlp_attributes(
         "service.name" => @options[:service] || File.basename($PROGRAM_NAME.to_s), "service.version" => @options[:release],
@@ -771,6 +778,7 @@ module Tasalio
       sets, onces, unsets, drops = Normalize.traits(set, set_once, unset)
       say(:warn, "traits dropped: #{drops.map { |d| "#{d["key"]} (#{d["code"]})" }.join(", ")}", :traits) unless drops.empty?
       say(:warn, "a trait value of nil is refused; use unset_traits to remove a key", :trait_nil) if [set, set_once].any? { |m| Hash === m && m.value?(nil) }
+      sets, onces = [sets, onces].map { |m| m.to_h { |k, v| [k, Normalize.redacted?(k, @event_redact) ? Normalize::FILTERED : v] } }
       entry = { "user_id" => user, "device_id" => device, "$set" => sets, "$set_once" => onces, "$unset" => unsets }
       entry.delete_if { |_, v| v.nil? || (v.respond_to?(:empty?) && v.empty?) }
       entry["timestamp"] = now
@@ -804,7 +812,7 @@ module Tasalio
                      [{ "type" => "Message", "value" => Normalize.text(message, 8192), "stack" => Errors.here(root) }]
                    end
       trace, span = ids(scope)
-      tags = scope.tags.merge(Hash === opts["tags"] ? (Normalize.copy(opts["tags"], redact: [], depth: 1, bytes: 200) || {}) : {})
+      tags = Normalize.copy(scope.tags.merge(Hash === opts["tags"] ? opts["tags"] : {}), redact: @redact, depth: 1, bytes: 200) || {}
       context = scope.context.merge(execution_context).merge(Hash === opts["context"] ? opts["context"] : {})
       context = Normalize.copy(context, redact: @redact) || {}
       context.merge!(lib_context(scope))

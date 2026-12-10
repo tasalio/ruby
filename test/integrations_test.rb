@@ -70,11 +70,11 @@ class IntegrationsTest < Minitest::Test
     tracer = OpenTelemetry.tracer_provider.tracer("app")
     Tasalio.with_scope do
       Tasalio.set_user("u-otel")
-      tracer.in_span("checkout") { Tasalio.capture_message("inside otel") }
+      tracer.in_span("checkout", attributes: { "api_key" => "k1" }) { Tasalio.capture_message("inside otel") }
     end
     assert Tasalio.flush
     span = RECORDER.spans.find { |s| s["name"] == "checkout" }
-    assert_equal "u-otel", attr(span, "user.id")
+    assert_equal ["u-otel", "[Filtered]"], [attr(span, "user.id"), attr(span, "api_key")]
     error = RECORDER.errors.find { |x| x.dig("exceptions", 0, "value") == "inside otel" }
     assert_equal span["traceId"], error["trace_id"], "errors link to the OpenTelemetry trace"
   end

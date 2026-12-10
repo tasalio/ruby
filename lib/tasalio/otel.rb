@@ -28,7 +28,7 @@ module Tasalio
           "parentSpanId" => d.parent_span_id == ::OpenTelemetry::Trace::INVALID_SPAN_ID ? nil : d.parent_span_id.unpack1("H*"),
           "name" => Normalize.text(d.name, 1024), "kind" => KIND.fetch(d.kind, 1),
           "startTimeUnixNano" => d.start_timestamp.to_s, "endTimeUnixNano" => d.end_timestamp.to_s,
-          "attributes" => Tasalio.otlp_attributes(d.attributes || {}),
+          "attributes" => Tasalio.otlp_attributes(@client.span_attributes(d.attributes || {})),
           "status" => { "code" => STATUS.fetch(d.status.code, 0), "message" => Normalize.text(d.status.description, 1024) }
         )
       rescue StandardError
