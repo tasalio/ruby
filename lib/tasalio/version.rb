@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
 module Tasalio
-  VERSION = "0.2.1"
+  VERSION = "0.3.0"
   SPEC = "1.5.0"
 end

@@ -16,8 +16,10 @@ module Tasalio
           Tasalio.init(
             key: ENV["TASALIO_KEY"].presence || Rails.application.credentials.dig(:tasalio, :key),
             enabled: !Rails.env.test?,
-            # Solid Queue recurring task keys (config/recurring.yml) or sidekiq-cron job names, to heartbeat tokens:
-            # heartbeats: { "nightly_cleanup" => ENV["TASALIO_HEARTBEAT_NIGHTLY_CLEANUP"] },
+            # Solid Queue recurring tasks and sidekiq-cron jobs get a heartbeat each, except in development and test:
+            # heartbeats: false,
+            # Strings that must never leave the app, wherever they appear:
+            # redact_values: [Rails.application.credentials.dig(:payments, :secret)],
             # Your own hosts that receive traceparent and baggage:
             # trace_propagation_targets: ["api.example.com"],
           )

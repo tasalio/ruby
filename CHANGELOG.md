@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.3.0
+
+### Behaviour
+
+- Heartbeats are checked in by handle: `check_in("nightly-sync", status)` posts to `/v1/check-ins` with the secret key, and `monitor:` creates or updates the heartbeat from code. `with_heartbeat` runs its block as a unit of work, tags the error it captures with the handle and the run, sends the exit code of an `exit` inside it, and fails a run still open when the process ends. New: `start_heartbeat(handle)` for a worker that runs for good, with `tick` and `stop`. A token of 32 hex characters still pings its own route.
+- Breaking: every Solid Queue recurring task and sidekiq-cron job checks in under its own name, with its schedule and timezone, unless it runs more often than once a minute. Before, only tasks mapped to a token did. `heartbeats` is `true` or `false`; the `{ task => token }` hash is deprecated and keeps its old meaning until the next major.
+- Breaking: heartbeats are off when `environment` is `development`, `dev`, `local`, `test` or `testing`. `heartbeats: true` sends them there.
+- A failed ping is tried twice more, 1 s and 2 s later, before the next one goes, so a start never lands after its finish. At most 100 pings wait, and the newest is dropped past that. After a `404` a handle or token is left alone for the life of the process. Before, a failed ping was dropped.
+- Anything shaped like a secret is `[Filtered]` in every string the SDK sends: private keys, passwords in URLs, secret query parameters and assignments, JWTs, vendor API keys, `Bearer` and `Basic` values, card numbers and IBANs that pass their checksum, the SDK's own key, the strings in `redact_values`, and with `redact_env_values` (on) the values of environment variables with secret names. Before, only values under listed keys were.
+- Filtering runs after the `before_*` hooks and before strings are cut, on errors, source lines, breadcrumbs, logs, spans, event properties, traits and heartbeat output. Before, a hook saw filtered data and could put a secret back, and a secret cut in half by a limit was sent.
+- The SDK calls none of an app's methods while copying a value: an object that is not plain data is sent as `[ClassName]`. Before, `to_s` was called on it.
+- SQL on spans has every literal masked whatever instrumentation made the span, and `url.full` on any span is reduced like a request URL.
+- Logs and spans have queues of their own. `max_queue_size` is 10,000 (was 1,000) and `max_queue_bytes` 16 MiB: at either the oldest span goes first, then the oldest log, event and trait update, an error last, and a log or span never pushes out an event or an error. `max_batch_size` (1,000) caps a request and is halved after a timeout.
+- `408` is retried like `503`. An HTML page with a success status (a captive portal, a proxy's sign-in page) is a network failure: the queue is kept and sending waits five minutes. `Retry-After` and rate-limit waits are held to an hour.
+- Batches carry `sent_at`. `track` and `capture_*` take `event_id:` and `timestamp:`, so a caller's own retry is deduplicated by the server.
+- `SIGTERM` and `SIGINT` flush the queue within `shutdown_timeout_ms`, errors first, and the process then ends as it would have. `handle_signals: false` leaves it to the app.
+- `log_level` (`info`) is the least severe log line sent, whatever level a broadcast logger is set to, and `max_logs_per_second` (1,000) drops the newest lines past it. `max_errors_per_minute` (100) does the same for one type and message. A log line built from an exception carries `exception.type`, `exception.message` and `exception.stacktrace`; a hash is sent as attributes.
+- `source_context_lines` (5) sets the source lines sent around a frame, `request_headers` adds header names to the seven sent on errors, and `server_name` sets `host.name` on logs and spans and `$server_name` on events. Logs and spans carry `process.pid`.
+- An exception that was never raised gets the stack of the place that captured it. A bot's request (a crawler, Tasalio's own uptime check) makes no span.
+- New: a Resque adapter. Trace and identity ride in the payload, each job has its own scope and span, and what a job queued is sent before `perform` returns, because the worker's child leaves through `exit!`.
+- On the same workloads as 0.2.1: `track` takes 4 µs (was 12), a repeated error 2 µs (was about 100), and a request through the middleware 15 µs and 6.6 KiB allocated (was 35 µs and 16 KiB). The README lists each number beside its budget, and CI fails a pull request that goes 10% over the base branch's allocations or twice its timings.
+- Implements Tasalio SDK spec 1.5.0.
+
 ## 0.2.1
 
 ### Behaviour
