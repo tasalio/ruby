@@ -2,6 +2,7 @@
 
 require_relative "helper"
 require "open3"
+require "rbconfig"
 require "rake"
 require "sidekiq"
 require "sidekiq-cron"
@@ -117,6 +118,17 @@ class HardeningTest < Minitest::Test
     c.capture_message("pattern", context: { "Route_No" => "021000021", "route_name" => "home" })
     assert c.flush
     assert_equal ["[Filtered]", "home"], rec.errors.first["context"].values_at("Route_No", "route_name")
+  end
+
+  def test_exit_codes_outside_0_to_255_and_signal_kills_are_failures
+    c, rec = client
+    scripts = ["exit 0", "exit 3"]
+    scripts << "Process.kill(:KILL, Process.pid)" unless Gem.win_platform? # a killed Windows process has an exit code
+    statuses = [0, 3, 255, -1, 256, 1.5, Float::NAN] + scripts.map { |code| Process.wait2(spawn(RbConfig.ruby, "-e", code))[1] }
+    statuses.each { |s| assert c.check_in("t", s), s.inspect }
+    assert c.flush
+    expected = ["", "/3", "/255", "/fail", "/fail", "/fail", "/fail", "", "/3", "/fail"].first(statuses.size)
+    assert_equal expected.map { |s| "/v1/check-ins/t#{s}" }, rec.check_ins
   end
 
   def test_a_rack_request_sends_seven_headers_a_reduced_path_and_a_reduced_outgoing_url

@@ -73,7 +73,7 @@ Each run sends `start`, then `ok` (also when the block leaves with `break`, `ret
 
 ```ruby
 Tasalio.monitor("<token>") { NightlySync.run }      # start, then ok or fail; returns the block's value
-Tasalio.check_in("<token>", 3)                        # an exit code; "start", "ok", "fail" also work
+Tasalio.check_in("<token>", $?)                       # an exit code or $?, any code outside 0–255 or a kill is fail; "start", "ok", "fail" also work
 ```
 
 ### Hotwire, Turbo and importmap

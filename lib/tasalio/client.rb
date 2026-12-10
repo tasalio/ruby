@@ -223,7 +223,9 @@ module Tasalio
         signal = case status
                  when nil, "ok", :ok, 0 then nil
                  when "start", :start, "fail", :fail then status.to_s
-                 when Integer then status.clamp(0, 255).to_s
+                 when Integer then status.between?(1, 255) ? status.to_s : "fail"
+                 when Numeric then "fail"
+                 when Process::Status then status.success? ? nil : status.exitstatus&.to_s || "fail"
                  else
                    next say(:warn, "check_in status is start, ok, fail or an exit code", :check_in) || false
                  end
