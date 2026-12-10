@@ -27,7 +27,7 @@ class IntegrationsTest < Minitest::Test
   ENV["OTEL_TRACES_EXPORTER"] = "none"
   OpenTelemetry::SDK.configure
   Tasalio.init(key: "tsl_sk_test", host: "https://ingest.test", transport: RECORDER, flush_interval_ms: 60_000,
-               disabled_integrations: ["uncaught"])
+               heartbeats: { "Nightly Sync (EU)" => true, "ticker" => true }, disabled_integrations: ["uncaught"])
 
   class HardWorker
     include Sidekiq::Job
@@ -68,6 +68,15 @@ class IntegrationsTest < Minitest::Test
     assert_equal ["nightly-sync-eu-", "ok", nil, start["runId"]], finish.values_at("handle", "status", "monitor", "runId")
     assert_kind_of Integer, finish["durationMs"]
     assert_includes Sidekiq::Cron::Job.ancestors, Tasalio::Sidekiq::CronJob
+  end
+
+  def test_a_scheduled_job_the_app_did_not_name_gets_no_heartbeat
+    job = { "class" => "IntegrationsTest::HardWorker", "args" => [] }
+    Tasalio.scheduled("hourly cleanup", "0 * * * *") { Tasalio::Sidekiq::ClientMiddleware.new.call(HardWorker, job, "default", nil) { nil } }
+    assert_nil job.dig("tasalio", "heartbeat")
+    Tasalio::Sidekiq::ServerMiddleware.new.call(HardWorker.new, job, "default") { nil }
+    assert Tasalio.flush
+    assert_empty RECORDER.check_ins
   end
 
   def test_a_job_scheduled_more_often_than_once_a_minute_gets_no_heartbeat

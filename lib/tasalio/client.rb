@@ -75,7 +75,7 @@ module Tasalio
       @request_headers = @options[:request_headers].grep(String).map(&:downcase)
       @log_floor = Tasalio::Logger::LEVELS.fetch(@options[:log_level])
       heartbeats = @options[:heartbeats]
-      @tokens = Hash === heartbeats ? heartbeats.to_h { |k, v| [Normalize.text(k, 255), v] } : nil
+      @scheduled = Hash === heartbeats ? heartbeats.to_h { |k, v| [Normalize.text(k, 255), v] } : [:all, "all"].include?(heartbeats)
       @heartbeats = [true, false].include?(heartbeats) ? heartbeats : !QUIET_ENVIRONMENTS.include?(@options[:environment].to_s.downcase)
       @root = Scope.new(self)
       seed(@options[:initial_scope])
@@ -355,14 +355,16 @@ module Tasalio
       @transport&.stop_heartbeat(handle)
     end
 
-    # The handle or token a scheduled job checks in with, nil when it has no heartbeat. The deprecated heartbeats
-    # hash names the only jobs that do; otherwise every scheduled job does, under its own name.
+    # The handle or token a scheduled job checks in with, nil when it has no heartbeat. A heartbeat counts against
+    # the plan, so only the jobs the heartbeats hash names have one: under the handle or token given, or under the
+    # job's own name when the value is true. heartbeats: :all names every job.
     def scheduled_heartbeat(name)
       return nil unless active? && @heartbeats && String === name
-      return @tokens[name] if @tokens
 
-      handle = name.downcase.gsub(/[^a-z0-9_-]+/, "-")[0, 64]
-      handle if @otlp && !handle.empty?
+      given = Hash === @scheduled ? @scheduled[name] : @scheduled
+      given = given.name if Symbol === given
+      given = name.downcase.gsub(/[^a-z0-9_-]+/, "-")[0, 64] if given == true
+      given if String === given && !given.empty? && (@otlp || TOKEN.match?(given))
     end
 
     # Heartbeat runs still open when the process exits fail; exit! gives its own code.
@@ -740,9 +742,6 @@ module Tasalio
         @options[:host] = @options[:host].chomp("/")
         @otlp = !@options[:key].start_with?("tsl_pk_")
         say(:warn, "a public key (tsl_pk_) sends errors and events only; logs, traces and heartbeats need the secret key (tsl_sk_)", :public_key) unless @otlp
-        if @tokens
-          say(:warn, "heartbeats: { job => token } is deprecated and goes in the next major: scheduled jobs check in under their own name, and heartbeats is true or false", :heartbeats_hash)
-        end
         @transport = Transport.new(self)
         @config = Thread.new { remote_config }
         @config.report_on_exception = false
@@ -862,7 +861,7 @@ module Tasalio
       when nil
         case name
         when :initial_scope then Hash === value
-        when :heartbeats then value == true || value == false || Hash === value
+        when :heartbeats then value == true || value == false || Hash === value || value == :all || value == "all"
         when :clock then value.respond_to?(:now) && value.respond_to?(:sleep)
         else String === value
         end

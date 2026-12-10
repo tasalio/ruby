@@ -28,7 +28,7 @@ class HardeningTest < Minitest::Test
 
   RECORDER = Recorder.new
   Tasalio.init(key: "tsl_sk_test", host: "https://ingest.test", transport: RECORDER, flush_interval_ms: 60_000,
-               disabled_integrations: ["uncaught"])
+               heartbeats: :all, disabled_integrations: ["uncaught"])
   MAIN = Tasalio.client
 
   def setup = RECORDER.requests.clear
@@ -141,14 +141,26 @@ class HardeningTest < Minitest::Test
     assert_empty rec.check_ins
   end
 
-  # Deprecated in 0.3.0: the hash names the only scheduled jobs that check in, each with its token.
-  def test_the_heartbeats_hash_still_maps_scheduled_jobs_to_tokens
-    c, rec = client(heartbeats: { "nightly" => TOKEN }, logger: ::Logger.new(nil))
-    assert_equal [TOKEN, nil], [c.scheduled_heartbeat("nightly"), c.scheduled_heartbeat("hourly")]
+  # A heartbeat counts against the plan, so a scheduled job checks in only when the app names it: with a handle,
+  # true for its own name, or a token as in 0.2. heartbeats: :all names every one.
+  def test_only_the_scheduled_jobs_the_app_names_check_in
+    log = StringIO.new
+    c, rec = client(heartbeats: { "nightly" => TOKEN, "Weekly Report" => true, weekly_digest: "digest" }, logger: ::Logger.new(log))
+    assert_equal [TOKEN, "weekly-report", "digest", nil],
+                 ["nightly", "Weekly Report", "weekly_digest", "hourly"].map { |name| c.scheduled_heartbeat(name) }
     assert_equal 1, c.job("NightlyJob", "sidekiq", "default", { "heartbeat" => "nightly" }) { 1 }
     assert_equal 2, c.job("HourlyJob", "sidekiq", "default", { "heartbeat" => "hourly" }) { 2 }
+    assert_equal 3, c.job("ReportJob", "sidekiq", "default", { "heartbeat" => "Weekly Report", "monitor" => { "schedule" => "0 9 * * 1" } }) { 3 }
     assert c.flush
     assert_equal ["/v1/check-ins/#{TOKEN}/start", "/v1/check-ins/#{TOKEN}"], rec.pings.map { |p| p.split("?").first }
+    assert_equal [%w[weekly-report start], %w[weekly-report ok]], rec.check_ins
+    assert_empty log.string, "the hash is not deprecated"
+
+    assert_nil client.first.scheduled_heartbeat("hourly"), "no job checks in unless it is named"
+    assert_nil client(heartbeats: true).first.scheduled_heartbeat("hourly")
+    assert_equal "hourly-sync", client(heartbeats: :all).first.scheduled_heartbeat("Hourly Sync")
+    assert_nil client(heartbeats: :all, environment: "development").first.scheduled_heartbeat("Hourly Sync")
+    assert_nil client(heartbeats: { "nightly" => true }, environment: "test").first.scheduled_heartbeat("nightly")
   end
 
   def test_the_hundred_and_first_waiting_ping_is_dropped_and_the_newest_at_that

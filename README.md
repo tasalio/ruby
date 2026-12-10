@@ -57,13 +57,19 @@ Set the project's secret key (`tsl_sk_…`) in `TASALIO_KEY`, or under `tasalio:
 - **logs**: `Rails.logger` broadcasts to Tasalio as OTLP (`log_level` and above, `info` unless you change it), with the request's trace, user and request id. `Rails.logger.error(exception)` is also an error.
 - **traces**: a span per request, per job, per `Net::HTTP` call, and per `sql.active_record` query (literals masked), view render and cache call.
 - **jobs**: ActiveJob carries the request's trace and identity in its own serialisation; each job runs in its own scope with its class, id, queue and attempt on errors and its span; a failure that escapes the job (after `retry_on`) is captured once; the sender is woken after each job.
-- **heartbeats** for every Solid Queue recurring task and sidekiq-cron job, created from its own schedule (below).
+- **heartbeats** for the Solid Queue recurring tasks and sidekiq-cron jobs you name, created from their own schedule (below).
 
 `rails tasalio:test` sends an error, an event, a log and a span and prints what the server answered.
 
 ### Heartbeats
 
-A heartbeat is checked in by its handle, the name it has in Tasalio. Solid Queue recurring tasks (`config/recurring.yml`) and sidekiq-cron jobs check in by themselves: each run sends `start` with the task's own schedule and timezone, which creates the heartbeat the first time and updates it after, then `ok`, or `fail` with the error. The handle is the task's key or the job's name, lowercased, with anything but letters, digits, `_` and `-` made `-`. A job that runs more often than once a minute gets none, with one warning. Anything else (GoodJob cron, rake, a script):
+A heartbeat is checked in by its handle, the name it has in Tasalio. Name the Solid Queue recurring tasks (`config/recurring.yml`) and sidekiq-cron jobs that should have one:
+
+```ruby
+Tasalio.init(heartbeats: { "nightly_cleanup" => true, "Weekly report" => "weekly-report" })
+```
+
+`true` takes the task's key or the job's name as the handle, lowercased, with anything but letters, digits, `_` and `-` made `-`; a string is the handle itself. Each run of a named job sends `start` with its own schedule and timezone, which creates the heartbeat the first time and updates it after, then `ok`, or `fail` with the error. No other job checks in, so none adds a heartbeat to your plan by surprise; `heartbeats: :all` gives every scheduled job one. A job that runs more often than once a minute gets none, with one warning. Anything else (GoodJob cron, rake, a script):
 
 ```ruby
 Tasalio.with_heartbeat("nightly-sync", monitor: { schedule: "0 3 * * *", timezone: "Europe/Amsterdam", grace: 10 }) { NightlySync.run }
@@ -76,7 +82,7 @@ loop { work; beat.tick }                         # once tick is used, a stuck lo
 - An exit code outside 0–255 or a process a signal killed is `fail`. `monitor` takes `name`, `schedule` (cron) or `interval_seconds`, `timezone` and `grace` (minutes); without it the heartbeat must already exist.
 - Pings are queued for the background thread, in order, so a job never waits on Tasalio, even when it is down. One that fails is tried twice more, 1 s and 2 s later; at most 100 wait. After a `404` the handle is left alone until the process restarts.
 - Heartbeats are off when `environment` is `development`, `dev`, `local`, `test` or `testing`, so a laptop never pages anyone; `heartbeats: true` sends them there, `false` turns them off everywhere. They need the secret key.
-- A token from 0.2 (32 hex characters) still works wherever a handle goes. `heartbeats: { "task" => token }` is deprecated: with it only the named tasks check in, each on its token.
+- A token from 0.2 (32 hex characters) still works wherever a handle goes, `heartbeats: { "task" => token }` included.
 
 ### Hotwire, Turbo and importmap
 
@@ -166,7 +172,7 @@ Pass them to `Tasalio.init`. An option in code wins over its environment variabl
 | `ignore_errors` | | `[]` | Strings (substring), regexps or exception classes |
 | `before_send`, `before_track`, `before_breadcrumb`, `before_send_log`, `before_send_span` | | none | Return the record, changed or not, or `nil` to drop it |
 | `trace_propagation_targets` | | `[]` | Your hosts that receive `traceparent` and `baggage` on outgoing `Net::HTTP` calls |
-| `heartbeats` | `TASALIO_HEARTBEATS` | `true`; `false` in development and test | Check-ins, and a heartbeat for every Solid Queue recurring task and sidekiq-cron job |
+| `heartbeats` | `TASALIO_HEARTBEATS` | `true`; `false` in development and test | `false` sends no check-in, `true` sends them in development too. A hash names the scheduled jobs that check in (task key or job name to `true`, a handle or a token); `:all` is every scheduled job |
 | `sidekiq_report_after_retries` | | `false` | `true` reports a failing Sidekiq job only on its last attempt |
 | `integrations` | | `[]` | Objects with `setup(client)` |
 | `default_integrations` | | `true` | `false` turns every default below off |
@@ -202,7 +208,7 @@ Measured with `ruby bench/overhead.rb` (Ruby 4.0, one arm64 core in Docker), bes
 | The queue holding 1,000 records of 1 KiB | 1.1 MiB | 2 MiB |
 | Requests per 1,000 events; connections opened by five flushes | 1; 1 | |
 
-CI runs the same script on every pull request against the base branch: an allocation or a count more than 10% over it fails the build, and so does a timing over twice it.
+CI runs the same script: an allocation, a count or the queue's size over its budget fails the build, and on a pull request so does one more than 10% over the base branch, or a timing over twice it.
 
 Tests inject every failure we know into a local ingest (down, 10 s slow, a response a byte at a time or cut off after its headers, 500, 429, 413, 408, a proxy's HTML page, connection reset, garbage): the app's status codes do not change, the added latency stays under 5 ms a request, heartbeat pings return at once, and `close` returns within its budget.
 
@@ -219,8 +225,9 @@ Tests inject every failure we know into a local ingest (down, 10 s slow, a respo
 Tasalio (errors, events, logs, traces, heartbeats) is installed with the `tasalio` gem.
 Rails: `bundle add tasalio && bin/rails g tasalio:install`, then set TASALIO_KEY (tsl_sk_...). Nothing else is needed for
 errors, logs, traces and the Devise user. Track product events with `Tasalio.track("name", { props })`, link people with
-`Tasalio.identify(user.id, { email: user.email })`. Solid Queue recurring tasks and sidekiq-cron jobs get a heartbeat by
-themselves; wrap any other scheduled job in `Tasalio.with_heartbeat("handle", monitor: { schedule: "0 3 * * *" }) { ... }`.
+`Tasalio.identify(user.id, { email: user.email })`. Give a Solid Queue recurring task or sidekiq-cron job a heartbeat with
+`heartbeats: { "<task key>" => true }` in config/initializers/tasalio.rb; wrap any other scheduled job in
+`Tasalio.with_heartbeat("handle", monitor: { schedule: "0 3 * * *" }) { ... }`.
 Check the setup with `bin/rails tasalio:test`.
 ```
 
