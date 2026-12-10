@@ -8,7 +8,13 @@ class TablesTest < Minitest::Test
 
   def self.cases(file) = JSON.parse(File.read("#{FIXTURES}/#{file}.json"))["cases"]
 
-  cases("responses").each do |c|
+  CONTRACTS = File.expand_path("../spec/contracts", __dir__)
+  CAPS = JSON.parse(File.read(File.expand_path("../tasalio-spec.json", __dir__)))["capabilities"]
+
+  def self.contract(file) = JSON.parse(File.read("#{CONTRACTS}/#{file}.json"))
+
+  # The rows a fault mode plays are run against a socket in faults_test.rb.
+  cases("responses").reject { |c| c["fault"] }.each do |c|
     define_method("test_response: #{c["name"]}") do
       now = Time.now
       headers = (c["headers"] || {}).transform_values do |v|
@@ -16,11 +22,24 @@ class TablesTest < Minitest::Test
       end
       d = Tasalio::Transport.decide(c["endpoint"] || "/v1/batch", c["status"], headers, c["body"], now)
       assert_equal c["action"], d[:action].to_s
-      assert_equal c["wait"], d[:wait] || "escalating" if c.key?("wait")
+      assert_equal c["wait"], d[:network] ? "network" : d[:wait] || "escalating" if c.key?("wait")
       assert_equal c["categories"], d[:categories] if c.key?("categories")
       assert_equal "disableGzip", d[:degrade].to_s.gsub(/_(\w)/) { Regexp.last_match(1).upcase } if c.key?("degrade")
       assert_equal c["billing"], d[:billing] if c.key?("billing")
     end
+  end
+
+  # The server's contracts, held as literals in the SDK: a spec sync that changes one fails here.
+  def test_the_redaction_contracts_are_the_sdks_own
+    patterns = self.class.contract("redact-patterns")
+    assert_equal patterns["mask"], Tasalio::Redact::FILTERED
+    assert_equal patterns["minBytes"], Tasalio::Redact::MIN_BYTES
+    assert_equal patterns["patterns"].map { |p| p.values_at("name", "pattern", "flags", "replace", "check") },
+                 Tasalio::Redact::PATTERNS
+    assert_equal self.class.contract("redacted-keys").values.grep(Array).first, Tasalio::Redact::KEYS
+    assert_equal self.class.contract("bot-user-agents")["substrings"], Tasalio::Client::BOTS
+    assert_equal self.class.contract("inbound-filter")["denyMessageSubstrings"], Tasalio::Client::NOISE
+    assert_equal self.class.contract("limits").dig("otlp", "longValueKeys"), Tasalio::Client::LONG_VALUES
   end
 
   cases("traits").each do |c|
@@ -35,14 +54,18 @@ class TablesTest < Minitest::Test
     end
   end
 
-  cases("privacy").each do |c|
+  cases("privacy").select { |c| CAPS.include?(c["capability"]) }.each do |c|
     define_method("test_privacy: #{c["name"]}") do
-      got = case c["kind"]
-            when "headers" then Tasalio::Normalize.headers(c["in"], c["sendDefaultPii"], Tasalio::Normalize::REDACTED + c.fetch("redactedKeys", []))
-            when "path" then Tasalio::Normalize.path(c["in"])
-            else Tasalio::Normalize.url(c["in"])
-            end
-      assert_equal c["out"], got
+      keys = c.fetch("redactedKeys", []).map { |k| (m = %r{\A/(.*)/(i?)\z}.match(k)) ? Regexp.new(m[1], m[2] == "i") : k }
+      redact = Tasalio::Redact.new(keys, c.fetch("redactValues", []))
+      case c["kind"]
+      when "headers" then assert_equal c["out"], Tasalio::Normalize.headers(c["in"], c["sendDefaultPii"], redact)
+      when "path" then assert_equal c["out"], Tasalio::Normalize.path(c["in"])
+      when "url" then assert_equal c["out"], Tasalio::Normalize.url(c["in"])
+      when "text" then assert_equal c["out"], redact.text(c["in"])
+      when "key" then assert_equal c["filtered"], redact.key?(c["in"])
+      else flunk "unknown privacy kind #{c["kind"]}"
+      end
     end
   end
 

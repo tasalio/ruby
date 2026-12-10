@@ -85,7 +85,7 @@ module Tasalio
       guard(:register) do
         next @client.say(:warn, "register needs a hash", :register) unless Hash === map
 
-        (copy(map) || {}).each { |k, v| @registered[k] = v }
+        (Normalize.copy(map, redact: @client.event_redact) || {}).each { |k, v| @registered[k] = v }
       end
     end
 
@@ -98,10 +98,12 @@ module Tasalio
         crumb = { "message" => crumb } if String === crumb
         next @client.say(:warn, "add_breadcrumb needs a hash or a message", :breadcrumb) unless Hash === crumb
 
-        crumb = copy(crumb, 3)
+        crumb = Normalize.copy(crumb, depth: 3, bytes: 255 + Redact::SLACK)
         crumb["timestamp"] ||= Time.now.utc.iso8601(3)
         crumb = @client.hook(:before_breadcrumb, crumb, nil)
         next unless crumb
+
+        crumb = copy(crumb, 3)
 
         @breadcrumbs << crumb
         @breadcrumbs.shift while @breadcrumbs.size > MAX_BREADCRUMBS

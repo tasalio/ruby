@@ -4,11 +4,13 @@ require "logger"
 require "net/http"
 require "uri"
 require_relative "tasalio/version"
+require_relative "tasalio/redact"
 require_relative "tasalio/normalize"
 require_relative "tasalio/scope"
 require_relative "tasalio/errors"
 require_relative "tasalio/tracing"
 require_relative "tasalio/logger"
+require_relative "tasalio/heartbeat"
 require_relative "tasalio/transport"
 require_relative "tasalio/client"
 require_relative "tasalio/middleware"
@@ -51,12 +53,14 @@ module Tasalio
       opts[:default_integrations] && !opts[:disabled_integrations].map(&:to_s).include?(name)
     end
 
-    # Marks jobs enqueued in the block as runs of the named heartbeat (a Solid Queue task key, a sidekiq-cron name).
-    def scheduled(name)
-      return yield unless @client&.options&.dig(:heartbeats)&.key?(name.to_s)
+    # Marks jobs enqueued in the block as runs of the heartbeat named after the scheduled job (a Solid Queue task key,
+    # a sidekiq-cron name). cron is the scheduler's own line: it rides on the job as the monitor's settings.
+    def scheduled(name, cron = nil)
+      mark = heartbeat_mark(name.to_s, cron)
+      return yield unless mark
 
       previous = Fiber[:tasalio_heartbeat]
-      Fiber[:tasalio_heartbeat] = name.to_s
+      Fiber[:tasalio_heartbeat] = mark
       begin
         yield
       ensure
@@ -101,11 +105,36 @@ module Tasalio
     end
     alias monitor with_heartbeat
 
+    def start_heartbeat(...)
+      @client ? @client.start_heartbeat(...) : Heartbeat.new(nil, nil, 0, 0)
+    end
+
     def logger
       @client&.logger || (@inert_logger ||= ::Logger.new(nil))
     end
 
     private
+
+    # [name, monitor] for a scheduled job with a heartbeat, nil for one without. A job that runs more often than once
+    # a minute has none: a minute is the server's floor.
+    def heartbeat_mark(name, cron)
+      client = @client
+      return nil unless client&.scheduled_heartbeat(name)
+
+      parsed = defined?(::Fugit) && cron && ::Fugit.parse_cronish(cron.to_s)
+      return [name, nil] unless parsed
+
+      if parsed.rough_frequency < 60
+        client.say(:warn, "#{name} runs more often than once a minute, so it gets no heartbeat", [:schedule, name])
+        return nil
+      end
+      zone = parsed.zone&.to_s
+      fields = parsed.to_cron_s.delete_suffix(" #{zone}").split
+      fields.shift if fields.size == 6 # the seconds field
+      [name, { "name" => name, "schedule" => fields.join(" "), "timezone" => zone }.compact]
+    rescue StandardError
+      nil
+    end
 
     def call(name, fallback, *args, &block)
       return @client.public_send(name, *args, &block) if @client
@@ -149,13 +178,19 @@ module Tasalio
       nil
     end
 
-    # An uncaught exception reaches here as $!: report it, flush, then let the process die as it would have.
+    # An uncaught exception reaches here as $!: report it, flush (errors first), then let the process die as it would
+    # have. SIGTERM and SIGINT arrive the same way when the app traps neither: Ruby runs this, then dies by the
+    # signal, so no handler of ours is installed. handle_signals: false leaves the queue unsent on a signal.
     def exit_handler
+      client = @client or return
       error = $!
+      return if error.is_a?(SignalException) && !client.options[:handle_signals]
+
       if error && !error.is_a?(SystemExit) && !error.is_a?(SignalException)
-        @client&.capture_exception(error, mechanism: { "type" => "uncaught", "handled" => false })
+        client.capture_exception(error, mechanism: { "type" => "uncaught", "handled" => false })
       end
-      @client&.close
+      client.finish_runs
+      client.close
     end
   end
 
@@ -179,6 +214,18 @@ module Tasalio
     end
   end
   Process.singleton_class.prepend(ForkHook)
+
+  # exit! runs no at_exit hook and no ensure: a heartbeat run it ends sends its code first.
+  module ExitHook
+    private
+
+    def exit!(status = false)
+      Tasalio.client&.exiting(status)
+      super
+    end
+  end
+  Kernel.prepend(ExitHook)
+  [Kernel, Process].each { |m| m.singleton_class.prepend(Module.new { include ExitHook; public :exit! }) }
 end
 
 require_relative "tasalio/rails" if defined?(::Rails::Railtie)

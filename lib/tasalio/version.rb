@@ -2,5 +2,5 @@
 
 module Tasalio
   VERSION = "0.2.1"
-  SPEC = "1.4.0"
+  SPEC = "1.5.0"
 end

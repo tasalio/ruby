@@ -1,6 +1,6 @@
 {
   "$schema": "https://raw.githubusercontent.com/tasalio/spec/main/schema/tasalio-spec.schema.json",
-  "spec": "1.4.0",
+  "spec": "1.5.0",
   "lib": "tasalio-ruby",
   "runtimes": [
     "server"
@@ -12,7 +12,5 @@
     "heartbeats",
     "config"
   ],
-  "skipped": {
-    "globals that cannot be patched": "Ruby cannot unfreeze Net::HTTP inside the shared fixture process; test/frozen_test.rb runs this case in its own process with Net::HTTP frozen"
-  }
+  "skipped": {}
 }

@@ -75,38 +75,39 @@ module Tasalio
 
     module SolidQueueTask
       def enqueue(at:)
-        Tasalio.scheduled(key) { super }
+        Tasalio.scheduled(key, schedule) { super }
       end
     end
 
     module Notifications
       DB = { "sqlite" => "sqlite", "postgresql" => "postgresql", "postgis" => "postgresql", "mysql2" => "mysql",
              "trilogy" => "mysql", "mysql" => "mysql" }.freeze
-      LITERALS = /'(?:[^']|'')*'|(?<![\w$.])\d+(?:\.\d+)?/
 
       module_function
 
+      # The subscribers, so a test can remove them.
       def subscribe(client)
-        on(client, "sql.active_record") do |e|
+        subscribers = [on(client, "sql.active_record") do |e|
           p = e.payload
           next if p[:name] == "SCHEMA" || p[:cached]
 
-          sql = p[:sql].to_s
-          op = sql[/\A\s*(\w+)/, 1]&.upcase
+          sql = p[:sql]
+          op = sql[/\A\s*(\w+)/, 1]&.upcase if String === sql
           adapter = p[:connection].respond_to?(:adapter_name) ? p[:connection].adapter_name.downcase : nil
           span(client, e, p[:name] || op || "SQL", :client,
                "db.system.name" => DB.fetch(adapter, adapter), "db.operation.name" => op,
-               "db.query.text" => Normalize.text(sql.gsub(LITERALS, "?"), 2048))
-        end
+               "db.query.text" => Normalize.sql(sql, quoted: DB[adapter] == "mysql"))
+        end]
         %w[render_template.action_view render_partial.action_view render_collection.action_view].each do |name|
-          on(client, name) do |e|
+          subscribers << on(client, name) do |e|
             file = e.payload[:identifier].to_s.delete_prefix("#{Tasalio.root}/")
-            span(client, e, "#{name.split(".").first.tr("_", " ")} #{file}", :internal, "code.filepath" => file)
+            span(client, e, "#{name.split(".").first.tr("_", " ")} #{file}", :internal, "code.file.path" => file)
           end
         end
         %w[cache_read.active_support cache_write.active_support cache_fetch_hit.active_support].each do |name|
-          on(client, name) { |e| span(client, e, name.delete_suffix(".active_support"), :internal, "cache.hit" => e.payload[:hit]) }
+          subscribers << on(client, name) { |e| span(client, e, name.delete_suffix(".active_support"), :internal, "cache.hit" => e.payload[:hit]) }
         end
+        subscribers
       end
 
       def on(client, name)
@@ -118,13 +119,13 @@ module Tasalio
       end
 
       def span(client, event, name, kind, attributes)
-        client.notification_span(name, kind, Tasalio.nanos - (event.duration * 1_000_000).to_i, attributes.compact)
+        client.notification_span(name, kind, event.duration / 1000.0, attributes.compact)
       end
     end
 
     def self.install(client)
       ::Rails.error.subscribe(ErrorSubscriber.new) if Tasalio.integration?("rails")
-      client.redact.concat(ActiveSupport::ParameterFilter.precompile_filters(::Rails.application.config.filter_parameters).grep(Regexp))
+      client.redact.add(ActiveSupport::ParameterFilter.precompile_filters(::Rails.application.config.filter_parameters).grep(Regexp))
       ActiveSupport.on_load(:active_job) { prepend Tasalio::Rails::ActiveJob } if Tasalio.integration?("active_job")
       ActiveSupport.on_load(:action_cable_channel) { prepend Tasalio::Rails::CableChannel } if Tasalio.integration?("action_cable")
       if Tasalio.integration?("solid_queue")
@@ -133,7 +134,6 @@ module Tasalio
       Notifications.subscribe(client) if Tasalio.integration?("notifications")
       if Tasalio.integration?("rails_logger")
         if ::Rails.logger.respond_to?(:broadcast_to)
-          client.logger.level = [::Rails.logger.level, ::Logger::INFO].max
           ::Rails.logger.broadcast_to(client.logger)
         else
           client.debug("Rails.logger (#{::Rails.logger.class}) cannot broadcast, so Rails logs are not sent; add Tasalio.logger to your logger")

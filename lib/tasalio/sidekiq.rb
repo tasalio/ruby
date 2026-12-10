@@ -32,10 +32,10 @@ module Tasalio
       end
     end
 
-    # sidekiq-cron 1.x calls enque!, 2.x enqueue!.
+    # sidekiq-cron 1.x calls enque!, 2.x enqueue!. Each run checks in under the job's name, with its cron line.
     module CronJob
-      def enque!(...) = Tasalio.scheduled(name) { super }
-      def enqueue!(...) = Tasalio.scheduled(name) { super }
+      def enque!(...) = Tasalio.scheduled(name, cron) { super }
+      def enqueue!(...) = Tasalio.scheduled(name, cron) { super }
     end
 
     def self.install

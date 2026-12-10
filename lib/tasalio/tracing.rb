@@ -9,7 +9,8 @@ module Tasalio
   class Span
     attr_reader :trace_id, :span_id, :parent_id, :sampled
 
-    def initialize(client, name, kind: :internal, trace_id: nil, parent_id: nil, sampled: true, attributes: {})
+    # duration: seconds already spent, for a span built from a finished notification.
+    def initialize(client, name, kind: :internal, trace_id: nil, parent_id: nil, sampled: true, attributes: {}, duration: 0)
       @client = client
       @name = name.to_s
       @kind = KIND.fetch(kind, 1)
@@ -18,7 +19,10 @@ module Tasalio
       @parent_id = parent_id
       @sampled = sampled
       @attributes = attributes
-      @start = Tasalio.nanos
+      if sampled # an unsampled span does no work beyond its ids
+        @start = Tasalio.nanos - (duration * 1_000_000_000).to_i
+        @clock = Clock.now - duration
+      end
       @status = 0
     end
 
@@ -54,8 +58,9 @@ module Tasalio
       status = { "code" => @status }
       status["message"] = Normalize.text(@message, 1024) if @message && @status == 2
       { "traceId" => @trace_id, "spanId" => @span_id, "parentSpanId" => @parent_id, "kind" => @kind,
-        "name" => Normalize.text(@name, 1024), "startTimeUnixNano" => @start.to_s, "endTimeUnixNano" => Tasalio.nanos.to_s,
-        "attributes" => Tasalio.otlp_attributes(@client.span_attributes(@attributes.merge(identity))), "status" => status }.compact
+        "name" => Normalize.text(@name, 512 + Redact::SLACK), "startTimeUnixNano" => @start.to_s,
+        "endTimeUnixNano" => (@start + ((Clock.now - @clock) * 1_000_000_000).to_i).to_s, # the duration is monotonic
+        "attributes" => Tasalio.otlp_attributes(@attributes.merge(identity), @client.redact), "status" => status }.compact
     end
   end
 
@@ -63,19 +68,19 @@ module Tasalio
     Process.clock_gettime(Process::CLOCK_REALTIME, :nanosecond)
   end
 
-  # OTLP attributes from any map: one bad value (NaN, invalid UTF-8, a raising to_s) costs only itself.
-  def self.otlp_attributes(map)
-    map.filter_map do |k, v|
+  # OTLP attributes from any map, at most the 128 ingest takes, running none of the app's code: a value that is not
+  # plain data is its class name. A nested map or list is JSON, filtered by redact; Client#seal filters and cuts the rest.
+  def self.otlp_attributes(map, redact = nil)
+    map.first(128).filter_map do |k, v|
       value = case v
               when nil then next
               when true, false then { "boolValue" => v }
-              when Integer then { "intValue" => v.to_s }
+              when Integer then v.bit_length < 64 ? { "intValue" => v.to_s } : { "stringValue" => v.to_s }
               when Float then v.finite? ? { "doubleValue" => v } : next
-              when String then { "stringValue" => Normalize.text(v, 4096) }
-              when Hash, Array then { "stringValue" => JSON.generate(Normalize.copy(v, redact: [], bytes: 1024)) }
-              else { "stringValue" => Normalize.text(v.to_s, 4096) }
+              when Hash, Array then { "stringValue" => JSON.generate(Normalize.copy(v, redact: redact, bytes: 1024)) }
+              else { "stringValue" => Normalize.text(v, 16_384 + Redact::SLACK) }
               end
-      { "key" => Normalize.text(k, 256), "value" => value }
+      { "key" => Normalize.text(k, 255), "value" => value }
     rescue StandardError, SystemStackError
       nil
     end

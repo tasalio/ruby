@@ -22,12 +22,13 @@ class HardeningTest < Minitest::Test
 
     def errors = @requests.select { |p, _| p == "/v1/errors" }.flat_map { |_, b| b["errors"] }
     def spans = @requests.select { |p, _| p == "/v1/traces" }.flat_map { |_, b| b["resourceSpans"][0]["scopeSpans"][0]["spans"] }
-    def check_ins = @requests.map(&:first).select { |p| p.start_with?("/v1/check-ins/") }
+    def check_ins = @requests.select { |p, _| p == "/v1/check-ins" }.map { |_, b| b.values_at("handle", "status", "exitCode").compact }
+    def pings = @requests.map(&:first).select { |p| p.start_with?("/v1/check-ins/") }
   end
 
   RECORDER = Recorder.new
   Tasalio.init(key: "tsl_sk_test", host: "https://ingest.test", transport: RECORDER, flush_interval_ms: 60_000,
-               heartbeats: { "nightly" => "tok-nightly" }, disabled_integrations: ["uncaught"])
+               disabled_integrations: ["uncaught"])
   MAIN = Tasalio.client
 
   def setup = RECORDER.requests.clear
@@ -68,11 +69,10 @@ class HardeningTest < Minitest::Test
   end
 
   def test_with_heartbeat_sends_ok_on_break_and_throw
-    [1].each { Tasalio.with_heartbeat("tok-break") { break } }
-    catch(:done) { Tasalio.with_heartbeat("tok-throw") { throw :done } }
+    [1].each { Tasalio.with_heartbeat("on-break") { break } }
+    catch(:done) { Tasalio.with_heartbeat("on-throw") { throw :done } }
     assert Tasalio.flush
-    assert_equal %w[/v1/check-ins/tok-break/start /v1/check-ins/tok-break /v1/check-ins/tok-throw/start /v1/check-ins/tok-throw],
-                 RECORDER.check_ins
+    assert_equal [%w[on-break start], %w[on-break ok], %w[on-throw start], %w[on-throw ok]], RECORDER.check_ins
   end
 
   def test_hostile_span_values_cost_only_themselves
@@ -87,7 +87,7 @@ class HardeningTest < Minitest::Test
     assert_includes names, "caf�"
     assert_includes names, "GET"
     span = RECORDER.spans.find { |s| s["name"] == "caf�" }
-    assert_equal ["raw"], span["attributes"].map { |a| a["key"] }
+    assert_equal [["raw", "\uFFFD\uFFFD"], ["obj", "[Object]"]], span["attributes"].map { |a| [a["key"], a.dig("value", "stringValue")] }
   end
 
   def test_traits_tags_and_span_attributes_go_through_key_redaction
@@ -127,8 +127,38 @@ class HardeningTest < Minitest::Test
     statuses = [0, 3, 255, -1, 256, 1.5, Float::NAN] + scripts.map { |code| Process.wait2(spawn(RbConfig.ruby, "-e", code))[1] }
     statuses.each { |s| assert c.check_in("t", s), s.inspect }
     assert c.flush
-    expected = ["", "/3", "/255", "/fail", "/fail", "/fail", "/fail", "", "/3", "/fail"].first(statuses.size)
-    assert_equal expected.map { |s| "/v1/check-ins/t#{s}" }, rec.check_ins
+    expected = [%w[ok], ["fail", 3], ["fail", 255], %w[fail], %w[fail], %w[fail], %w[fail], %w[ok], ["fail", 3], %w[fail]].first(statuses.size)
+    assert_equal expected.map { |e| ["t", *e] }, rec.check_ins
+  end
+
+  TOKEN = "0123456789abcdef0123456789abcdef"
+
+  def test_a_token_is_pinged_on_its_own_route_with_the_exit_code
+    c, rec = client
+    [:start, 0, 3, 256].each { |s| assert c.check_in(TOKEN, s, run_id: "r-1", output: "tail") }
+    assert c.flush
+    assert_equal ["/start", "", "/3", "/fail"].map { |s| "/v1/check-ins/#{TOKEN}#{s}" }, rec.pings
+    assert_empty rec.check_ins
+  end
+
+  # Deprecated in 0.3.0: the hash names the only scheduled jobs that check in, each with its token.
+  def test_the_heartbeats_hash_still_maps_scheduled_jobs_to_tokens
+    c, rec = client(heartbeats: { "nightly" => TOKEN }, logger: ::Logger.new(nil))
+    assert_equal [TOKEN, nil], [c.scheduled_heartbeat("nightly"), c.scheduled_heartbeat("hourly")]
+    assert_equal 1, c.job("NightlyJob", "sidekiq", "default", { "heartbeat" => "nightly" }) { 1 }
+    assert_equal 2, c.job("HourlyJob", "sidekiq", "default", { "heartbeat" => "hourly" }) { 2 }
+    assert c.flush
+    assert_equal ["/v1/check-ins/#{TOKEN}/start", "/v1/check-ins/#{TOKEN}"], rec.pings.map { |p| p.split("?").first }
+  end
+
+  def test_the_hundred_and_first_waiting_ping_is_dropped_and_the_newest_at_that
+    c, rec = client(transport: ->(*) { sleep 0.2; [503, {}, ""] }, logger: ::Logger.new(nil))
+    results = 105.times.map { |i| c.check_in("job-#{i}", :ok) }
+    assert_operator results.count(true), :<=, 101, "one may already be with the sender"
+    assert results.first(100).all?
+    refute results.last
+    c.close(50)
+    assert_empty rec.check_ins
   end
 
   def test_a_rack_request_sends_seven_headers_a_reduced_path_and_a_reduced_outgoing_url
@@ -165,9 +195,9 @@ class HardeningTest < Minitest::Test
     bad = Class.new(StandardError) { def message = raise("no message for you") }
     refute_empty Tasalio.capture_exception(bad.new)
     assert_equal "café", Tasalio::Normalize.text("caf\xE9".dup.force_encoding("Windows-1252"), 100)
-    frame = Tasalio::Errors.frame("config.ru:3:in `block in <main>'", "/srv/app", {})
+    frame = Tasalio::Errors.frame("config.ru:3:in `block in <main>'", "/srv/app", {}, 5)
     assert frame["in_app"], "a relative path is the app's own"
-    refute Tasalio::Errors.frame("<internal:kernel>:90:in `tap'", "/srv/app", {})["in_app"]
+    refute Tasalio::Errors.frame("<internal:kernel>:90:in `tap'", "/srv/app", {}, 5)["in_app"]
   end
 
   def test_a_before_send_that_reports_again_does_not_recurse
@@ -221,11 +251,13 @@ class HardeningTest < Minitest::Test
 
   def test_sidekiq_cron_hooks_enque_and_keeps_keywords
     klass = Class.new do
-      def name = "nightly"
+      def name = "Nightly sync"
+      def cron = "0 3 * * * Europe/Amsterdam"
       def enque!(time = nil, at: nil) = [time, at, Fiber[:tasalio_heartbeat]]
     end
     klass.prepend(Tasalio::Sidekiq::CronJob)
-    assert_equal [1, 5, "nightly"], klass.new.enque!(1, at: 5)
+    monitor = { "name" => "Nightly sync", "schedule" => "0 3 * * *", "timezone" => "Europe/Amsterdam" }
+    assert_equal [1, 5, ["Nightly sync", monitor]], klass.new.enque!(1, at: 5)
   end
 
   def test_the_readme_self_test_line_exits_1_and_says_why_when_nothing_is_sent

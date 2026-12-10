@@ -7,11 +7,15 @@ module Tasalio
   # directly: logger.info("loaded user", user_id: 7). An error-level record carrying an exception is also an error.
   class Logger < ::Logger
     SEVERITY = { DEBUG => [5, "debug"], INFO => [9, "info"], WARN => [13, "warn"], ERROR => [17, "error"],
-                 FATAL => [21, "fatal"], UNKNOWN => [21, "fatal"] }.freeze
+                 FATAL => [21, "fatal"], UNKNOWN => [21, "unknown"] }.freeze
+    LEVELS = { "debug" => DEBUG, "info" => INFO, "warn" => WARN, "warning" => WARN, "error" => ERROR, "fatal" => FATAL,
+               "off" => UNKNOWN + 1 }.freeze
 
-    def initialize(client, level: DEBUG)
+    # level is the client's log_level. A BroadcastLogger may raise it with its own, and never lowers what is sent.
+    def initialize(client, level: INFO)
       super(nil, level: level)
       @client = client
+      @floor = level
     end
 
     %i[debug info warn error fatal unknown].each do |name|
@@ -36,7 +40,7 @@ module Tasalio
     private
 
     def emit(severity, message, attributes)
-      return if severity < level || Thread.current[:tasalio_internal] || !@client.active?
+      return if severity < level || severity < @floor || Thread.current[:tasalio_internal] || !@client.active?
 
       @client.log(severity, message, attributes)
     rescue StandardError

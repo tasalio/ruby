@@ -5,106 +5,127 @@ require "time"
 
 module Tasalio
   module Normalize
-    FILTERED = "[Filtered]"
-    REDACTED = ["password", "passwd", "pwd", "secret", "token", "auth", "authorization", "api key", "apikey", "private key",
-                "jwt", "bearer", "session", "session id", "sessionid", "sid", "cookie", "set cookie", "csrf", "xsrf",
-                "credential", "credentials", "card number", "cvv", "ssn", "iban"].freeze
+    FILTERED = Redact::FILTERED
     BLOCKED_IDS = %w[anonymous guest distinct_id distinctid device_id deviceid user_id userid id undefined null nan none
                      true false 0 [object\ object]].freeze
     TRAIT_ALIASES = { "email" => "$email", "name" => "$name", "username" => "$username", "avatar" => "$avatar",
                       "created" => "$created", "createdat" => "$created" }.freeze
     TRAIT_CANONICAL = TRAIT_ALIASES.values.uniq.freeze
+    EACH_PAIR = Hash.instance_method(:each_pair)
+    EACH = Array.instance_method(:each)
+    CLASS_OF = Kernel.instance_method(:class)
+    NAME_OF = Module.instance_method(:name)
 
     module_function
 
-    # A JSON-safe copy, bounded by depth, nodes and string bytes, with redacted keys filtered.
-    # Anything hostile (cycles, raising accessors, invalid UTF-8, NaN) costs only itself.
-    def copy(value, redact: REDACTED, depth: 3, bytes: 255, nodes: [2000], path: nil)
+    # A JSON-safe copy, bounded by depth, nodes and string bytes, that runs none of the app's code (section 19.7): a
+    # value that is not plain data is sent as its class name. With redact, values under its keys are filtered and
+    # every string passes its patterns before it is cut.
+    def copy(value, redact: nil, depth: 3, bytes: 255, nodes: [2000], path: nil)
       nodes[0] -= 1
       return nil if nodes[0].negative?
 
       case value
       when nil, true, false, Integer then value
       when Float then value.finite? ? value : nil
-      when String then text(value, bytes)
-      when Symbol then text(value.to_s, bytes)
+      when String then redact ? redact.clip(value, bytes) : text(value, bytes)
+      when Symbol then copy(value.name, redact: redact, bytes: bytes)
       when Hash
         return "[Truncated]" if depth <= 0
 
         out = {}
-        value.each do |k, v|
+        EACH_PAIR.bind_call(value) do |k, v|
           break if nodes[0].negative?
 
-          key = text(String === k || Symbol === k ? k.to_s : k.inspect, 128)
+          key = text(k, 128)
           next if out.key?(key)
 
           full = path ? "#{path}.#{key}" : key
-          out[key] = redacted?(key, redact, full) ? FILTERED : copy(v, redact: redact, depth: depth - 1, bytes: bytes, nodes: nodes, path: full)
+          out[key] = redact&.key?(key, full) ? FILTERED : copy(v, redact: redact, depth: depth - 1, bytes: bytes, nodes: nodes, path: full)
         end
         out
       when Array
         return "[Truncated]" if depth <= 0
 
         out = []
-        value.each do |v|
+        EACH.bind_call(value) do |v|
           break if nodes[0].negative?
 
           out << copy(v, redact: redact, depth: depth - 1, bytes: bytes, nodes: nodes, path: path)
         end
         out
-      when Time then value.utc.iso8601(3)
+      when Time then value.getutc.iso8601(3)
+      when Exception then copy("#{type_name(value)}: #{Errors.message(value)}", redact: redact, bytes: bytes)
+      when URI::Generic then url(value.to_s)
       else
-        return value.iso8601 if value.respond_to?(:iso8601)
-
-        text(value.to_s, bytes)
+        if (defined?(::Date) && ::Date === value) || (defined?(::ActiveSupport::TimeWithZone) && ::ActiveSupport::TimeWithZone === value)
+          value.iso8601
+        elsif defined?(::Rack::Request) && ::Rack::Request === value
+          { "method" => value.env["REQUEST_METHOD"], "route" => route(value.env) }.compact
+        elsif Numeric === value
+          copy(value.to_f)
+        else
+          text(value, bytes)
+        end
       end
     rescue StandardError, SystemStackError
       nil
     end
 
+    # Valid UTF-8 of at most bytes, cut on a code point. Anything that is not text is named, never asked.
     def text(value, bytes)
-      s = value.to_s
+      s = String === value ? value : plain(value)
       s = utf8(s) unless s.encoding == Encoding::UTF_8
-      s = s.scrub("�") unless s.valid_encoding?
-      s.bytesize > bytes ? s.byteslice(0, bytes).scrub("") : s
+      s = s.scrub("\uFFFD") unless s.valid_encoding?
+      cut(s, bytes)
     rescue StandardError
       ""
+    end
+
+    def cut(string, bytes) = string.bytesize > bytes ? string.byteslice(0, bytes).scrub("") : string
+
+    # The last bytes of a string, starting on a code point.
+    def tail(string, bytes) = string.bytesize > bytes ? string.byteslice(-bytes, bytes).scrub("") : string
+
+    def plain(value)
+      case value
+      when Symbol then value.name
+      when nil then ""
+      when Numeric, true, false then value.to_s
+      else "[#{type_name(value)}]"
+      end
+    end
+
+    def type_name(value)
+      klass = Kernel === value ? CLASS_OF.bind_call(value) : (class << value; self; end).superclass
+      NAME_OF.bind_call(klass) || "Object"
     end
 
     # Binary and ASCII strings are read as UTF-8; anything else (Windows-1252, Shift_JIS) is transcoded.
     def utf8(s)
       return s.dup.force_encoding(Encoding::UTF_8) if s.encoding == Encoding::BINARY || s.encoding == Encoding::US_ASCII
 
-      s.encode(Encoding::UTF_8, invalid: :replace, undef: :replace, replace: "�")
+      s.encode(Encoding::UTF_8, invalid: :replace, undef: :replace, replace: "\uFFFD")
     rescue EncodingError
       s.dup.force_encoding(Encoding::UTF_8)
-    end
-
-    RUNS = Hash.new { |h, r| h[r] = words(r).freeze } # the redact lists are configuration, so this stays small
-
-    # A Regexp that names a dot is matched against the key's dotted path, as Rails' ParameterFilter does.
-    def redacted?(key, extra = REDACTED, path = key)
-      found = words(key)
-      extra.any? do |r|
-        next r.match?(r.source.include?("\\.") ? path : key) if Regexp === r
-        next false unless String === r && !(run = RUNS[r]).empty?
-
-        run.size == 1 ? found.include?(run[0]) : found.each_cons(run.size).include?(run)
-      end
     end
 
     SAFE_HEADERS = %w[accept accept-language content-length content-type host referer user-agent].freeze
     SECRET_HEADER = /auth|token|secret|password|passwd|pwd|key|jwt|bearer|sso|saml|csrf|xsrf|credential|session|sid|identity|signature|cookie/
     ID_SEGMENT = /\A(?:[0-9]+|.*@.*|(?=.{16}).*[0-9].*|(?=.{16})[0-9a-fA-F-]+)\z/m
 
-    def headers(headers, pii, redact)
+    IP_HEADER = /forwarded|(?:\A|-)ip(?:\z|-)/
+
+    # The seven safe headers, those named in request_headers, or every one with send_default_pii (section 19.4).
+    def headers(headers, pii, redact, extra = [])
       headers.each_with_object({}) do |(key, value), out|
         name = key.to_s.downcase
-        next unless String === value && (pii || SAFE_HEADERS.include?(name)) && out.size < 50
+        next unless String === value && out.size < 50
+        next unless pii || SAFE_HEADERS.include?(name) || (extra.include?(name) && !IP_HEADER.match?(name))
 
-        out[key] = if SECRET_HEADER.match?(name) || redacted?(name, redact) then FILTERED
+        out[key] = if SECRET_HEADER.match?(name) || redact.key?(name) then FILTERED
                    elsif name == "referer" then url(value)
-                   else value
+                   else redact.clip(value, 1024)
                    end
       end
     end
@@ -120,7 +141,43 @@ module Tasalio
       "#{scheme}#{authority&.sub(%r{\A//.*@}m, "//")}#{path(rest)}"
     end
 
-    def words(key) = key.gsub(/([a-z0-9])([A-Z])|([A-Z])([A-Z][a-z])/, '\1\3 \2\4').downcase.scan(/[^\s_.-]+/)
+    DOLLAR_QUOTE = /\$(?:[A-Za-z_]\w*)?\$/
+    SQL_STRING = /[xXeEbBnN]?'(?:[^'\\]|''|\\.)*'/m
+    SQL_QUOTED = /"(?:[^"\\]|""|\\.)*"/m
+    SQL_NUMBER = /\b0[xX]\h+|(?<![\w$.])\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/
+
+    # A statement with every literal masked: '…', X'…', E'…', $tag$…$tag$, 0x… and numbers, and "…" where the database
+    # reads it as a string (quoted: MySQL). Cut to 16 KiB first, so a statement of any size costs the same.
+    def sql(statement, quoted: false)
+      s = text(statement, 16_384)
+      out = +""
+      from = 0
+      while (open = DOLLAR_QUOTE.match(s, from))
+        close = s.index(open[0], open.end(0)) # an unclosed one runs to the end, as the database reads it
+        out << mask(s[from...open.begin(0)], quoted) << "?"
+        from = close ? close + open[0].size : s.size
+      end
+      out << mask(s[from..], quoted)
+    end
+
+    def mask(sql, quoted)
+      sql = sql.gsub(SQL_STRING, "?")
+      sql = sql.gsub(SQL_QUOTED, "?") if quoted
+      sql.gsub(SQL_NUMBER, "?")
+    end
+
+
+    # The route template of a Rack env, where Rails or Sinatra left one.
+    def route(env)
+      return nil unless Hash === env
+
+      pattern = env["action_dispatch.route_uri_pattern"] || (route = env["action_dispatch.route"]) && route.path.spec
+      if pattern
+        pattern.to_s.delete_suffix("(.:format)")
+      elsif (route = env["sinatra.route"])
+        route.to_s.split(" ", 2).last
+      end
+    end
 
     # nil when the value is not a usable id (section 4.3).
     def id(value)
@@ -172,9 +229,11 @@ module Tasalio
       return out unless Hash === map
 
       map.each do |raw, value|
-        key = raw.to_s
+        key = String === raw || Symbol === raw ? raw.to_s : ""
         key = TRAIT_ALIASES.fetch(key.downcase, key)
-        if key.start_with?("$") && !TRAIT_CANONICAL.include?(key)
+        if key.empty?
+          drops << { "key" => "", "code" => "invalid_type" }
+        elsif key.start_with?("$") && !TRAIT_CANONICAL.include?(key)
           drops << { "key" => key, "code" => "reserved_key" }
         elsif !(String === value || Numeric === value || value == true || value == false) || (Float === value && !value.finite?)
           drops << { "key" => key, "code" => "invalid_type" }

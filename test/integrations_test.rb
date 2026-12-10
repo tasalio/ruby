@@ -20,14 +20,14 @@ class IntegrationsTest < Minitest::Test
 
     def errors = @requests.select { |_, p, _| p == "/v1/errors" }.flat_map { |_, _, b| b["errors"] }
     def spans = @requests.select { |_, p, _| p == "/v1/traces" }.flat_map { |_, _, b| b["resourceSpans"][0]["scopeSpans"][0]["spans"] }
-    def check_ins = @requests.select { |_, p, _| p.start_with?("/v1/check-ins/") }.map { |_, p, _| p }
+    def check_ins = @requests.select { |_, p, _| p == "/v1/check-ins" }.map { |_, _, b| b }
   end
 
   RECORDER = Recorder.new
   ENV["OTEL_TRACES_EXPORTER"] = "none"
   OpenTelemetry::SDK.configure
   Tasalio.init(key: "tsl_sk_test", host: "https://ingest.test", transport: RECORDER, flush_interval_ms: 60_000,
-               heartbeats: { "nightly" => "tok-nightly" }, disabled_integrations: ["uncaught"])
+               disabled_integrations: ["uncaught"])
 
   class HardWorker
     include Sidekiq::Job
@@ -58,12 +58,25 @@ class IntegrationsTest < Minitest::Test
 
   def test_sidekiq_cron_runs_send_heartbeats
     job = { "class" => "IntegrationsTest::HardWorker", "args" => [] }
-    Tasalio.scheduled("nightly") { Tasalio::Sidekiq::ClientMiddleware.new.call(HardWorker, job, "default", nil) { nil } }
-    assert_equal "nightly", job.dig("tasalio", "heartbeat")
+    Tasalio.scheduled("Nightly Sync (EU)", "every day at 3am") { Tasalio::Sidekiq::ClientMiddleware.new.call(HardWorker, job, "default", nil) { nil } }
+    monitor = { "name" => "Nightly Sync (EU)", "schedule" => "0 3 * * *" }
+    assert_equal ["Nightly Sync (EU)", monitor], job["tasalio"].values_at("heartbeat", "monitor")
     assert_equal 7, Tasalio::Sidekiq::ServerMiddleware.new.call(HardWorker.new, job, "default") { 7 }
     assert Tasalio.flush
-    assert_equal ["/v1/check-ins/tok-nightly/start", "/v1/check-ins/tok-nightly"], RECORDER.check_ins.map { |p| p.split("?").first }
+    start, finish = RECORDER.check_ins
+    assert_equal ["nightly-sync-eu-", "start", monitor], start.values_at("handle", "status", "monitor")
+    assert_equal ["nightly-sync-eu-", "ok", nil, start["runId"]], finish.values_at("handle", "status", "monitor", "runId")
+    assert_kind_of Integer, finish["durationMs"]
     assert_includes Sidekiq::Cron::Job.ancestors, Tasalio::Sidekiq::CronJob
+  end
+
+  def test_a_job_scheduled_more_often_than_once_a_minute_gets_no_heartbeat
+    job = { "class" => "IntegrationsTest::HardWorker", "args" => [] }
+    Tasalio.scheduled("ticker", "*/10 * * * * *") { Tasalio::Sidekiq::ClientMiddleware.new.call(HardWorker, job, "default", nil) { nil } }
+    assert_nil job.dig("tasalio", "heartbeat")
+    Tasalio::Sidekiq::ServerMiddleware.new.call(HardWorker.new, job, "default") { nil }
+    assert Tasalio.flush
+    assert_empty RECORDER.check_ins
   end
 
   def test_an_existing_opentelemetry_setup_is_kept_and_its_spans_carry_identity

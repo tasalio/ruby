@@ -46,7 +46,7 @@ class RailsTest < Minitest::Test
     config.action_dispatch.show_exceptions = :all
     config.consider_all_requests_local = false
     config.active_support.deprecation = :silence
-    config.filter_parameters += [:card_pin, /\Arouting_no\z/, :passw, :_key, "user.pin_code"]
+    config.filter_parameters += [:card_pin, /\Arouting_no\z/, :passw, :_key, "user.zip_code"]
     config.middleware.use Warden::Manager
   end
 
@@ -115,13 +115,13 @@ class RailsTest < Minitest::Test
   end
 
   def test_filter_parameters_names_match_as_rails_does
-    context = { "Password_Hint" => "p", "API_KEY" => "k", "pin_code" => "top", "user" => { "pin_code" => "1", "name" => "n" },
-                "users" => [{ "pin_code" => "2" }] }
+    context = { "Password_Hint" => "p", "API_KEY" => "k", "zip_code" => "top", "user" => { "zip_code" => "1", "name" => "n" },
+                "users" => [{ "zip_code" => "2" }] }
     Tasalio.capture_message("filtered like rails", context: context)
     assert Tasalio.flush
     c = RECORDER.items("/v1/errors", "errors").find { |x| x.dig("exceptions", 0, "value") == "filtered like rails" }["context"]
-    assert_equal ["[Filtered]", "[Filtered]", "top", { "pin_code" => "[Filtered]", "name" => "n" }, [{ "pin_code" => "2" }]],
-                 c.values_at("Password_Hint", "API_KEY", "pin_code", "user", "users")
+    assert_equal ["[Filtered]", "[Filtered]", "top", { "zip_code" => "[Filtered]", "name" => "n" }, [{ "zip_code" => "2" }]],
+                 c.values_at("Password_Hint", "API_KEY", "zip_code", "user", "users")
   end
 
   def test_event_log_and_spans_carry_the_request
