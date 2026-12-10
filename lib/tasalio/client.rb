@@ -767,7 +767,10 @@ module Tasalio
       values = [@options[:key], *@options[:redact_values]]
       if @options[:redact_env_values]
         names = Redact.new(keys)
-        ENV.each { |name, value| values << value if value.bytesize >= 12 && !value.match?(/\A\d+\z/) && names.key?(name) }
+        # PWD and OLDPWD match "pwd", and the working directory would filter every path in every stack.
+        ENV.each do |name, value|
+          values << value if value.bytesize >= 12 && !value.match?(/\A\d+\z/) && !%w[PWD OLDPWD].include?(name) && names.key?(name)
+        end
       end
       [Redact.new(keys, values), Redact.new(keys, values)]
     rescue ArgumentError, EncodingError
@@ -815,6 +818,7 @@ module Tasalio
       out = DEFAULTS.merge(defaults)
       ENV_NAMES.each do |name, var|
         next if env[var].to_s.empty?
+        next out[name] = :all if name == :heartbeats && env[var].casecmp?("all")
 
         out[name] = case name == :heartbeats ? true : DEFAULTS[name]
                     when true, false then !%w[false 0 no off].include?(env[var].downcase)
@@ -1175,10 +1179,19 @@ module Tasalio
       end
     end
 
+    # schedule is only ever a cron string: an interval (3600, 1.hour) goes as interval_seconds, a whole number.
     def monitor(given)
       return nil unless Hash === given
 
-      config = (Normalize.copy(given, depth: 1) || {}).slice("name", "schedule", "interval_seconds", "timezone", "grace")
+      raw = given.transform_keys(&:to_s)
+      config = (Normalize.copy(raw, depth: 1) || {}).slice("name", "timezone", "grace")
+      schedule, every = raw.values_at("schedule", "interval_seconds")
+      every = schedule if schedule.is_a?(Numeric)
+      if every.is_a?(Numeric) && every.to_f.finite?
+        config["interval_seconds"] = every.to_i
+      elsif String === schedule
+        config["schedule"] = Normalize.text(schedule, 255)
+      end
       config unless config.empty?
     end
 

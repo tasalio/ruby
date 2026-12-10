@@ -28,7 +28,7 @@ module Tasalio
     HOUR = 3600
     SIX_HOURS = 21_600
     NETWORK_WAIT = 300
-    PROXY_TIMEOUT_WAIT = 10 # a proxy's 408 waits like ingest's 503, which asks for ten seconds
+    LOCAL_FLOOR = 10 # a 408 or a 503 without Retry-After waits like ingest's own 503, which asks for ten seconds
     MAX_ATTEMPTS = 10
     MONTHLY = %w[monthly_cap_exceeded monthly_error_cap_exceeded project_monthly_cap_exceeded
                  project_monthly_error_cap_exceeded].freeze
@@ -53,6 +53,7 @@ module Tasalio
 
     def self.decide(endpoint, status, headers, body, now = Time.now)
       h = (headers || {}).to_h { |k, v| [k.to_s.downcase, Array(v).first.to_s] }
+      return { action: :shutdown, code: "redirect" } if (300..399).cover?(status) # whatever its body: most redirects carry a page
       return { action: :retry, wait: NETWORK_WAIT, network: true, code: "html" } if h["content-type"].to_s.downcase.start_with?("text/html")
 
       code = (Hash === body && (body["error"] || body["message"])).to_s
@@ -61,7 +62,6 @@ module Tasalio
       after = asked && [asked, HOUR].min
       case status
       when 200..299 then { action: :drop, code: "ok" }
-      when 300..399 then { action: :shutdown, code: "redirect" }
       when 400 then code.match?(/gzip/i) ? { action: :degrade, degrade: :disable_gzip, code: code } : { action: :drop, invalid: true, code: code }
       when 401 then { action: :shutdown, code: code }
       when 403 then otlp ? { action: :drop, invalid: true, code: code } : { action: :shutdown, code: code }
@@ -80,8 +80,10 @@ module Tasalio
         { action: :hold, wait: wait, categories: cats, billing: billing, code: code }
       when 0, 408, 500..599
         return { action: :drop, invalid: true, code: code } if otlp && ![0, 408, 502, 503, 504].include?(status)
+        return { action: :retry, wait: after, code: code } if after
 
-        { action: :retry, wait: after, code: code }
+        # local: no header set the wait, so an explicit flush lifts it
+        { action: :retry, wait: ([408, 503].include?(status) ? LOCAL_FLOOR : nil), local: true, code: code }
       else { action: :drop, invalid: true, code: code }
       end
     end
@@ -183,9 +185,10 @@ module Tasalio
     end
 
     # Sends what is queued, errors first. A flush tries every record at once unless the server asked it to wait; after
-    # a failed attempt of its own it follows the retry schedule, when the wait fits its deadline. background: the
-    # sender's pass, which keeps to the schedule throughout. Pings go in the order they were made: one that meets a
-    # network error, a timeout, 408 or 5xx is tried again, 1 s then 2 s later, before the next goes (section 11).
+    # a failed attempt of its own it follows the retry schedule, when the wait fits its deadline, unless the attempt got
+    # no answer, which is left to the sender's next pass. background: the sender's pass, which keeps to the schedule
+    # throughout. Pings go in the order they were made: one that meets a network error, a timeout, 408 or 5xx is tried
+    # again, 1 s then 2 s later, before the next goes (section 11).
     def flush(timeout, background: false)
       return false if @stopped
 
@@ -193,6 +196,7 @@ module Tasalio
       deadline = now + timeout
       sending(deadline) do
         @deadline = deadline
+        @unanswered = {}.compare_by_identity
         targets = @lock.synchronize { queued }
         tried = {}.compare_by_identity
         due = ->(i) { background || tried[i] ? i.next_at : i.floor_at }
@@ -205,12 +209,13 @@ module Tasalio
 
           t = now
           pings, records = pending.partition { |i| i.category == :check_in }
+          records.reject! { |i| @unanswered[i] }
           ping = pings.first
           ping = nil if ping && due.call(ping) > t
           ready = records.select { |i| due.call(i) <= t && !held?(i.category, t) }
           if ready.empty? && ping.nil?
             wake = (records.map { |i| [due.call(i), @holds[i.category.to_s] || 0].max } + pings.first(1).map(&due)).min
-            break if wake > deadline
+            break if wake.nil? || wake > deadline
 
             @clock.sleep(wake - t)
             next
@@ -419,12 +424,13 @@ module Tasalio
       json = body_for(endpoint, chunk, report, overhead)
       return split(endpoint, chunk) if json.bytesize > MAX_BYTES
 
-      status, headers, raw = post(endpoint, json, gzip)
+      status, headers, raw, cut = post(endpoint, json, gzip)
       body = parse(raw)
       @responses[endpoint] = [status, body]
       d = self.class.decide(endpoint, status, headers, body)
       @client.debug("#{endpoint} answered #{status} #{d[:code]}")
-      @batch = status.zero? ? [@batch / 2, 1].max : [@opts[:max_batch_size], 1].max if status.zero? || (200..299).cover?(status)
+      # A timeout or a reset halves the next batch; a refused connection says nothing of the link's speed.
+      @batch = cut ? [@batch / 2, 1].max : [@opts[:max_batch_size], 1].max if cut || (200..299).cover?(status)
       case d[:action]
       when :drop
         if (200..299).cover?(status)
@@ -445,7 +451,8 @@ module Tasalio
           @client.say(:warn, "#{endpoint} answered with an HTML page, not Tasalio's answer; sending waits #{d[:wait]}s", :html)
           nil
         else
-          retry_later(chunk, d[:wait], status == 408 ? PROXY_TIMEOUT_WAIT : 0)
+          chunk.each { |i| @unanswered[i] = true } if status.zero?
+          d[:local] ? retry_later(chunk, nil, d[:wait] || 0) : retry_later(chunk, d[:wait])
         end
       when :hold
         d[:categories].each do |cat|
@@ -484,10 +491,11 @@ module Tasalio
       @overhead["requests"] += 1
       @overhead["bytes_raw"] += json.bytesize
       @overhead["bytes_sent"] += body.bytesize
-      request("POST", endpoint, headers, body, deadline)
+      status, answer, raw = request("POST", endpoint, headers, body, deadline)
+      [status, answer, raw, status.zero?]
     rescue StandardError, Timeout::Error => e
       @client.debug("#{endpoint} failed: #{e.class}: #{Tasalio::Errors.message(e)}")
-      [0, {}, ""]
+      [0, {}, "", Timeout::Error === e || RESETS.any? { |reset| reset === e }]
     end
 
     def parse(raw)
@@ -595,7 +603,7 @@ module Tasalio
       rescue StandardError, Timeout::Error
         [0, {}, ""]
       end
-      html = answer.to_h.any? { |k, v| k.to_s.casecmp?("content-type") && Array(v).first.to_s.downcase.start_with?("text/html") }
+      html = !(300..399).cover?(status) && answer.to_h.any? { |k, v| k.to_s.casecmp?("content-type") && Array(v).first.to_s.downcase.start_with?("text/html") }
       if html || [0, 408].include?(status) || status >= 500
         item.attempts += 1
         if item.attempts < PING_ATTEMPTS

@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require "active_support/parameter_filter"
+
 module Tasalio
   module Rails
     # Rails.error is the main capture path: requests, ActiveJob (Solid Queue, GoodJob) and runner report through it.
@@ -123,9 +125,13 @@ module Tasalio
       end
     end
 
+    # filter_parameters as Rails reads them: a string or symbol is a case-insensitive substring, a Regexp a pattern, and
+    # a Proc is skipped.
+    def self.filters(list) = ActiveSupport::ParameterFilter.precompile_filters(list).grep(Regexp)
+
     def self.install(client)
       ::Rails.error.subscribe(ErrorSubscriber.new) if Tasalio.integration?("rails")
-      client.redact.add(ActiveSupport::ParameterFilter.precompile_filters(::Rails.application.config.filter_parameters).grep(Regexp))
+      client.redact.add(filters(::Rails.application.config.filter_parameters))
       ActiveSupport.on_load(:active_job) { prepend Tasalio::Rails::ActiveJob } if Tasalio.integration?("active_job")
       ActiveSupport.on_load(:action_cable_channel) { prepend Tasalio::Rails::CableChannel } if Tasalio.integration?("action_cable")
       if Tasalio.integration?("solid_queue")

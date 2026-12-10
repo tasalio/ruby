@@ -69,7 +69,7 @@ A heartbeat is checked in by its handle, the name it has in Tasalio. Name the So
 Tasalio.init(heartbeats: { "nightly_cleanup" => true, "Weekly report" => "weekly-report" })
 ```
 
-`true` takes the task's key or the job's name as the handle, lowercased, with anything but letters, digits, `_` and `-` made `-`; a string is the handle itself. Each run of a named job sends `start` with its own schedule and timezone, which creates the heartbeat the first time and updates it after, then `ok`, or `fail` with the error. No other job checks in, so none adds a heartbeat to your plan by surprise; `heartbeats: :all` gives every scheduled job one. A job that runs more often than once a minute gets none, with one warning. Anything else (GoodJob cron, rake, a script):
+`true` takes the task's key or the job's name as the handle, lowercased, with anything but letters, digits, `_` and `-` made `-`; a string is the handle itself. Each run of a named job sends `start` with its own schedule and timezone, which creates the heartbeat the first time and updates it after, then `ok`, or `fail` with the error. No other job checks in, so none adds a heartbeat to your plan by surprise; `heartbeats: :all` (`TASALIO_HEARTBEATS=all`) gives every scheduled job one, and is off in development like the default. A job that runs more often than once a minute gets none, with one warning. Anything else (GoodJob cron, rake, a script):
 
 ```ruby
 Tasalio.with_heartbeat("nightly-sync", monitor: { schedule: "0 3 * * *", timezone: "Europe/Amsterdam", grace: 10 }) { NightlySync.run }
@@ -79,7 +79,7 @@ loop { work; beat.tick }                         # once tick is used, a stuck lo
 ```
 
 - `with_heartbeat` (also `monitor`) returns the block's value. It sends `ok` when the block leaves with `break`, `return` or `throw`, `fail` with the exit code on `exit 3`, and `fail` when it raises: the error is captured once, tagged with the handle and the run, and raised on. A run still open when the process ends is a `fail`.
-- An exit code outside 0–255 or a process a signal killed is `fail`. `monitor` takes `name`, `schedule` (cron) or `interval_seconds`, `timezone` and `grace` (minutes); without it the heartbeat must already exist.
+- An exit code outside 0–255 or a process a signal killed is `fail`. `monitor` takes `name`, `schedule` (a cron string) or `interval_seconds`, `timezone` and `grace` (minutes); a number or a duration given as `schedule` (`3600`, `1.hour`) goes as `interval_seconds`. Without it the heartbeat must already exist. `Tasalio.scheduled(name, schedule) { enqueue }` marks a run of your own scheduler, with a cron line or an interval in seconds.
 - Pings are queued for the background thread, in order, so a job never waits on Tasalio, even when it is down. One that fails is tried twice more, 1 s and 2 s later; at most 100 wait. After a `404` the handle is left alone until the process restarts.
 - Heartbeats are off when `environment` is `development`, `dev`, `local`, `test` or `testing`, so a laptop never pages anyone; `heartbeats: true` sends them there, `false` turns them off everywhere. They need the secret key.
 - A token from 0.2 (32 hex characters) still works wherever a handle goes, `heartbeats: { "task" => token }` included.
@@ -157,14 +157,14 @@ Pass them to `Tasalio.init`. An option in code wins over its environment variabl
 | `traces_sample_rate` | `TASALIO_TRACES_SAMPLE_RATE` | `1` | Decided at the root; an incoming `traceparent` is followed |
 | `flush_at`, `flush_interval_ms` | | `100`, `5000` | |
 | `max_queue_size`, `max_queue_bytes` | | `10000`, `16777216` | At either cap the oldest span goes first, then the oldest log, event and trait update, and an error last. A log or span never pushes out an event or an error |
-| `max_batch_size` | | `1000` | Records in one request. Halved after a timeout, back once a request is accepted |
+| `max_batch_size` | | `1000` | Records in one request. Halved after a timeout or a reset, back once a request is accepted |
 | `request_timeout_ms`, `shutdown_timeout_ms` | | `10000`, `2000` | |
 | `handle_signals` | `TASALIO_HANDLE_SIGNALS` | `true` | The queue is flushed on `SIGTERM` and `SIGINT` before the process ends as it would have. `false`: call `Tasalio.close` yourself |
 | `send_default_pii` | | `false` | `true` sends every request header on errors, not only accept, accept-language, content-length, content-type, host, referer and user-agent; values of auth, key, token, cookie and similar headers stay `[Filtered]` |
 | `request_headers` | | `[]` | More request header names to send on errors without `send_default_pii` |
 | `redacted_keys` | | `[]` | Names or Regexps matched against the key, added to the built-in list (`password`, `token`, `secret`, `auth`, `session`, `cookie`, `card` …) and, in Rails, your `filter_parameters`, matched as Rails matches them (`filter_parameters` are not applied to event properties or traits) |
 | `redact_values` | | `[]` | Strings of 8 bytes or more that become `[Filtered]` wherever they appear. The SDK's own key always is |
-| `redact_env_values` | | `true` | The values of environment variables whose names are on the key list (`STRIPE_SECRET_KEY`, `DATABASE_PASSWORD`) are filtered the same way |
+| `redact_env_values` | | `true` | The values of environment variables whose names are on the key list (`STRIPE_SECRET_KEY`, `DATABASE_PASSWORD`) are filtered the same way; never `PWD` or `OLDPWD` |
 | `source_context_lines` | | `5` | Lines of source sent around each of your own frames; `0` sends none |
 | `max_errors_per_minute` | | `100` | Of one type and message; the rest are counted, not sent. `0`: no limit |
 | `log_level` | `TASALIO_LOG_LEVEL` | `info` | The least severe log line sent: `debug`, `info`, `warn`, `error`, `fatal` or `off` |
@@ -172,7 +172,7 @@ Pass them to `Tasalio.init`. An option in code wins over its environment variabl
 | `ignore_errors` | | `[]` | Strings (substring), regexps or exception classes |
 | `before_send`, `before_track`, `before_breadcrumb`, `before_send_log`, `before_send_span` | | none | Return the record, changed or not, or `nil` to drop it |
 | `trace_propagation_targets` | | `[]` | Your hosts that receive `traceparent` and `baggage` on outgoing `Net::HTTP` calls |
-| `heartbeats` | `TASALIO_HEARTBEATS` | `true`; `false` in development and test | `false` sends no check-in, `true` sends them in development too. A hash names the scheduled jobs that check in (task key or job name to `true`, a handle or a token); `:all` is every scheduled job |
+| `heartbeats` | `TASALIO_HEARTBEATS` | `true`; `false` in development and test | `false` sends no check-in, `true` sends them in development too. A hash names the scheduled jobs that check in (task key or job name to `true`, a handle or a token); `:all` (`all` in the variable) is every scheduled job |
 | `sidekiq_report_after_retries` | | `false` | `true` reports a failing Sidekiq job only on its last attempt |
 | `integrations` | | `[]` | Objects with `setup(client)` |
 | `default_integrations` | | `true` | `false` turns every default below off |

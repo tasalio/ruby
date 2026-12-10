@@ -141,6 +141,21 @@ class HardeningTest < Minitest::Test
     assert_empty rec.check_ins
   end
 
+  def test_a_redirected_check_in_is_final_whatever_its_body
+    sent = 0
+    transport = lambda do |_m, url, *|
+      next [200, {}, "{}"] unless url.include?("/v1/check-ins")
+
+      sent += 1
+      [302, { "Content-Type" => "text/html", "Location" => "https://login.example" }, "<html>sign in</html>"]
+    end
+    clock = Struct.new(:now) { def sleep(seconds) = self.now += seconds }.new(0.0)
+    c, = client(transport: transport, heartbeats: true, clock: clock)
+    c.check_in("nightly", :start)
+    refute c.flush(5_000)
+    assert_equal 1, sent
+  end
+
   # A heartbeat counts against the plan, so a scheduled job checks in only when the app names it: with a handle,
   # true for its own name, or a token as in 0.2. heartbeats: :all names every one.
   def test_only_the_scheduled_jobs_the_app_names_check_in
@@ -365,21 +380,65 @@ class HardeningTest < Minitest::Test
     assert_empty logs(rec)
   end
 
-  def test_max_batch_size_caps_a_request_and_halves_after_a_timeout_until_one_is_accepted
+  def test_max_batch_size_caps_a_request_and_halves_after_a_timeout_or_a_reset_until_one_is_accepted
     sizes = []
-    answers = [0, 0, 202, 202]
+    failures = [Timeout::Error, Errno::ECONNRESET, Errno::ECONNREFUSED]
     transport = lambda do |_m, url, _h, body, _t|
       next [200, {}, "{}"] unless url.end_with?("/v1/batch")
 
       sizes << JSON.parse(body.b.start_with?("\x1f\x8b".b) ? Zlib.gunzip(body) : body)["batch"].size
-      status = answers.shift || 202
-      status.zero? ? raise(Timeout::Error) : [status, {}, "{}"]
+      failure = failures.shift
+      failure ? raise(failure) : [202, {}, "{}"]
     end
     c, = client(transport: transport, max_batch_size: 8, flush_at: 10_000)
     20.times { |i| c.track("e#{i}") }
+    refute c.flush, "a batch that got no answer is left to the next pass"
+    assert_equal [8, 4, 2, 2, 4], sizes, "halved after a timeout and a reset, not a refused connection; whole again once one is accepted"
     assert c.flush
-    assert_equal [8, 4, 2, 6], sizes.first(4), "halved after each timeout, back to max_batch_size once one is accepted"
-    assert_equal [4, 8], sizes.drop(4).sort, "each failed batch goes again whole"
+    assert_equal [8, 6], sizes.drop(5), "each failed batch goes again whole"
+  end
+
+  def test_a_408_or_a_bare_503_waits_ten_seconds_which_only_an_explicit_flush_lifts
+    [408, 503].each do |status|
+      clock = Struct.new(:now) { def sleep(seconds) = self.now += seconds }.new(0.0)
+      answers = [[status, {}], [503, { "Retry-After" => "30" }]]
+      sent = 0
+      transport = lambda do |_m, url, *|
+        next [200, {}, "{}"] unless url.end_with?("/v1/batch")
+
+        sent += 1
+        code, headers = answers.shift || [202, {}]
+        [code, headers, "{}"]
+      end
+      c, = client(transport: transport, clock: clock, flush_at: 10_000)
+      c.track("e")
+      refute c.flush(100)
+      clock.now = 9.5
+      c.transport.flush(0.4, background: true)
+      assert_equal 1, sent, "the sender waits out the floor"
+      refute c.flush(100)
+      assert_equal 2, sent, "an explicit flush tries again at once"
+      refute c.flush(100)
+      assert_equal 2, sent, "a wait the server set holds through a flush"
+    end
+  end
+
+  def test_an_interval_goes_as_interval_seconds_never_a_number_in_schedule
+    c, rec = client
+    c.check_in("a", :start, "monitor" => { "schedule" => 3600, "name" => "A" })
+    c.check_in("b", :start, monitor: { schedule: "0 3 * * *", interval_seconds: "hourly" })
+    c.check_in("c", :start, monitor: { interval_seconds: 90.0, schedule: :daily })
+    assert c.flush
+    assert_equal [{ "name" => "A", "interval_seconds" => 3600 }, { "schedule" => "0 3 * * *" }, { "interval_seconds" => 90 }],
+                 rec.requests.select { |p, _| p == "/v1/check-ins" }.map { |_, b| b["monitor"] }
+  end
+
+  def test_tasalio_heartbeats_all_checks_in_every_scheduled_job
+    ENV["TASALIO_HEARTBEATS"] = "ALL"
+    c, = client
+    assert_equal [:all, "hourly-sync"], [c.options[:heartbeats], c.scheduled_heartbeat("Hourly Sync")]
+  ensure
+    ENV.delete("TASALIO_HEARTBEATS")
   end
 
   def test_batches_carry_sent_at

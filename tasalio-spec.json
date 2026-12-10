@@ -10,7 +10,14 @@
     "server",
     "otlp",
     "heartbeats",
-    "config"
+    "config",
+    "scheduler"
   ],
-  "skipped": {}
+  "skipped": {
+    "a framework proxy is sent as its type name": "Ruby's frameworks have no context-local proxy object to send",
+    "key: Laravel's dontFlash is an exact name": "Laravel's $dontFlash; Ruby has no Laravel adapter",
+    "key: Laravel's dontFlash matches no other key": "Laravel's $dontFlash; Ruby has no Laravel adapter",
+    "key: Symfony's password_parameter is an exact name": "Symfony's password_parameter; Ruby has no Symfony adapter",
+    "key: Django's sensitive_post_parameters are words of the key list": "Django's sensitive_post_parameters; Ruby has no Django adapter"
+  }
 }

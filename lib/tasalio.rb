@@ -54,9 +54,10 @@ module Tasalio
     end
 
     # Marks jobs enqueued in the block as runs of the heartbeat named after the scheduled job (a Solid Queue task key,
-    # a sidekiq-cron name). cron is the scheduler's own line: it rides on the job as the monitor's settings.
-    def scheduled(name, cron = nil)
-      mark = heartbeat_mark(name.to_s, cron)
+    # a sidekiq-cron name). schedule is the scheduler's own: a cron line, or an interval in seconds (3600, 1.hour). It
+    # rides on the job as the monitor's settings.
+    def scheduled(name, schedule = nil)
+      mark = heartbeat_mark(name.to_s, schedule)
       return yield unless mark
 
       previous = Fiber[:tasalio_heartbeat]
@@ -117,17 +118,20 @@ module Tasalio
 
     # [name, monitor] for a scheduled job with a heartbeat, nil for one without. A job that runs more often than once
     # a minute has none: a minute is the server's floor.
-    def heartbeat_mark(name, cron)
+    def heartbeat_mark(name, schedule)
       client = @client
       return nil unless client&.scheduled_heartbeat(name)
 
-      parsed = defined?(::Fugit) && cron && ::Fugit.parse_cronish(cron.to_s)
-      return [name, nil] unless parsed
+      every = schedule.to_i if schedule.is_a?(Numeric) # is_a?, not ===, so an ActiveSupport::Duration counts
+      parsed = every.nil? && defined?(::Fugit) && schedule && ::Fugit.parse_cronish(schedule.to_s)
+      return [name, nil] unless every || parsed
 
-      if parsed.rough_frequency < 60
+      if (every || parsed.rough_frequency) < 60
         client.say(:warn, "#{name} runs more often than once a minute, so it gets no heartbeat", [:schedule, name])
         return nil
       end
+      return [name, { "name" => name, "interval_seconds" => every }] if every
+
       zone = parsed.zone&.to_s
       fields = parsed.to_cron_s.delete_suffix(" #{zone}").split
       fields.shift if fields.size == 6 # the seconds field

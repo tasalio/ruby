@@ -23,6 +23,7 @@ class TablesTest < Minitest::Test
       d = Tasalio::Transport.decide(c["endpoint"] || "/v1/batch", c["status"], headers, c["body"], now)
       assert_equal c["action"], d[:action].to_s
       assert_equal c["wait"], d[:network] ? "network" : d[:wait] || "escalating" if c.key?("wait")
+      assert_equal c["action"] == "retry" && !d[:network] && !headers.key?("Retry-After"), !!d[:local], "a wait no header set is local"
       assert_equal c["categories"], d[:categories] if c.key?("categories")
       assert_equal "disableGzip", d[:degrade].to_s.gsub(/_(\w)/) { Regexp.last_match(1).upcase } if c.key?("degrade")
       assert_equal c["billing"], d[:billing] if c.key?("billing")
@@ -54,10 +55,20 @@ class TablesTest < Minitest::Test
     end
   end
 
+  SKIPPED = JSON.parse(File.read(File.expand_path("../tasalio-spec.json", __dir__)))["skipped"]
+
+  def self.pattern(entry) = (m = %r{\A/(.*)/(i?)\z}.match(entry)) ? Regexp.new(m[1], m[2] == "i") : entry
+
   cases("privacy").select { |c| CAPS.include?(c["capability"]) }.each do |c|
     define_method("test_privacy: #{c["name"]}") do
-      keys = c.fetch("redactedKeys", []).map { |k| (m = %r{\A/(.*)/(i?)\z}.match(k)) ? Regexp.new(m[1], m[2] == "i") : k }
-      redact = Tasalio::Redact.new(keys, c.fetch("redactValues", []))
+      skip SKIPPED[c["name"]] if SKIPPED.key?(c["name"])
+      redact = Tasalio::Redact.new(c.fetch("redactedKeys", []).map { |k| self.class.pattern(k) }, c.fetch("redactValues", []))
+      if (framework = c["framework"])
+        assert_equal "rails", framework["name"]
+        require "rails"
+        require "tasalio/rails"
+        redact.add(Tasalio::Rails.filters(framework["list"].map { |k| self.class.pattern(k) }))
+      end
       case c["kind"]
       when "headers" then assert_equal c["out"], Tasalio::Normalize.headers(c["in"], c["sendDefaultPii"], redact)
       when "path" then assert_equal c["out"], Tasalio::Normalize.path(c["in"])

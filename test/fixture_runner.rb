@@ -10,6 +10,8 @@ require "rbconfig"
 require "rails"
 require "tasalio"
 require "tasalio/rails"
+require "tasalio/sidekiq"
+require "fugit" # what sidekiq-cron and Solid Queue read a schedule with
 
 # Runs one spec fixture case against the public API with a scripted transport. Only what reaches the wire is asserted.
 # test/fixtures_test.rb defines a test per case; test/fixture_child.rb runs the cases that need a process of their own.
@@ -66,7 +68,7 @@ module FixtureRunner
         i = @respond.index { |r| r["endpoint"].nil? || r["endpoint"] == uri.path }
         r = i && @respond.delete_at(i)
         @held.wait(@lock, r["delayMs"] / 1000.0) if r && r["delayMs"] && !@released
-        raise Errno::ECONNREFUSED if r && r["status"].zero?
+        raise Timeout::Error, "no answer" if r && r["status"].zero?
         next [r["status"], r["headers"] || {}, r.key?("body") ? JSON.generate(r["body"]) : ""] if r
 
         FixtureRunner.accepted(uri.path)
@@ -274,7 +276,7 @@ module FixtureRunner
       whole = Hash === raw && raw.delete("$wholeEnv")
       was = ENV.to_h
       ENV.replace(whole ? env : was.merge(env)) if env
-      @clock = FakeClock.new if @file == "heartbeats"
+      @clock = FakeClock.new if @file == "heartbeats" || JSON.generate(@case["steps"] || []).include?('"do":"advance"')
       names = @case["clients"] || ["main"]
       @scripts = {}
       @logs = {}
@@ -317,7 +319,8 @@ module FixtureRunner
       return nil if raw.nil? && @case.key?("options")
 
       opts = { key: "tsl_sk_test", host: "https://ingest.test", flush_interval_ms: 60_000, transport: script, logger: log }
-      opts.merge!(clock: @clock, shutdown_timeout_ms: 10_000) if @clock # a flush covers a ping's three attempts
+      opts[:clock] = @clock if @clock
+      opts[:shutdown_timeout_ms] = 10_000 if @file == "heartbeats" # a flush covers a ping's three attempts
       opts.merge!(host: "http://unresolvable.test", transport: nil) if @mode == "unresolvableHost"
       (Hash === raw ? raw : {}).each do |k, v|
         case k
@@ -328,6 +331,9 @@ module FixtureRunner
         else opts[FixtureRunner.camel_to_snake(k).to_sym] = v
         end
       end
+      # A Ruby app names its scheduled jobs' heartbeats in the heartbeats hash.
+      named = (@case["steps"] || []).select { |s| s["do"] == "scheduledJob" && s["args"][2] }.to_h { |s| s["args"].values_at(0, 2) }
+      opts[:heartbeats] = named unless named.empty?
       @key = opts[:key]
       opts
     end
@@ -432,6 +438,7 @@ module FixtureRunner
       when "hostFetch" then host_fetch(args[0])
       when "query" then query(client, args[0])
       when "advance" then advance(client, args[0])
+      when "scheduledJob" then scheduled_job(*args.first(2), nested)
       when "startHeartbeat" then (@heartbeat = client.start_heartbeat(*args)) && nil
       when /\Aheartbeat\.(tick|stop)\z/ then @heartbeat.public_send(Regexp.last_match(1))
       when "signal"
@@ -504,14 +511,29 @@ module FixtureRunner
       subscribers&.each { |s| ActiveSupport::Notifications.unsubscribe(s) }
     end
 
-    # Moves the clock, stopping at each moment a heartbeat is due, as the sender's timer would.
+    # Moves the clock a second at a time, stopping at each moment a heartbeat is due, and makes the sender's pass on
+    # each, within what is left of the window, as its timer would.
     def advance(client, ms)
       target = @clock.now + (ms / 1000.0)
-      while (due = client.transport.next_beat) && due <= target
-        @clock.now = due
-        client.transport.beat
+      while @clock.now < target
+        step = [@clock.now + 1, target].min
+        while (due = client.transport.next_beat) && due <= step
+          @clock.now = due
+          client.transport.beat
+        end
+        @clock.now = step
+        client.transport.flush(target - step, background: true)
       end
-      @clock.now = target
+      nil
+    end
+
+    # One run of a sidekiq-cron job: enqueued under Tasalio.scheduled with its schedule, then worked.
+    def scheduled_job(name, schedule, nested)
+      job = { "class" => name, "args" => [] }
+      Tasalio.scheduled(name, Hash === schedule ? schedule["every"] : schedule) do
+        Tasalio::Sidekiq::ClientMiddleware.new.call(nil, job, "default", nil) { nil }
+      end
+      Tasalio::Sidekiq::ServerMiddleware.new.call(nil, job, "default") { run_steps(nested || []) }
       nil
     end
 
@@ -601,6 +623,11 @@ module FixtureRunner
         @t.assert_equal n, got, "occurrences of #{message}"
       end
       (expect["itemCount"] || {}).each { |endpoint, n| @t.assert_equal n, items(main, endpoint, "item").size, "items sent to #{endpoint}" }
+      (expect["bodies"] || {}).each do |endpoint, want|
+        bodies = requests.select { |r| r["path"] == endpoint && records?(r) }.map { |r| r["body"] }
+        @t.refute_empty bodies, "requests to #{endpoint}"
+        bodies.each { |body| @t.assert match?(want, body), "#{endpoint} body #{body}" }
+      end
       (expect["neverSent"] || []).each do |secret|
         secret = expand(secret)
         @scripts.each_value { |s| s.requests.each { |r| @t.refute_includes r["raw"], secret, "#{r["path"]} carries a secret" } }
