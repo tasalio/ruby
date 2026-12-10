@@ -1,8 +1,9 @@
 # frozen_string_literal: true
 
-# ruby bench/overhead.rb: the numbers in the README's Overhead section, beside the budgets of spec section 27.
-# --base DIR runs the same workloads on the checkout in DIR and fails when a counter is over that one's by more than
-# 10%, or a timing over twice it.
+# ruby bench/overhead.rb: the numbers in the README's Overhead section, beside the budgets of spec section 27. A counter
+# over its budget fails the run; timings vary with the machine, so they only fail against a base. --base DIR runs the
+# same workloads on the checkout in DIR and fails when a counter is over that one's by more than 10%, or a timing over
+# twice it.
 require "json"
 require "objspace"
 require "rbconfig"
@@ -147,21 +148,22 @@ end
 
 budgets = { "track_us" => 10, "track_bytes" => 4096, "capture_first_us" => 100, "capture_deduplicated_us" => 5,
             "middleware_p50_us" => 20, "middleware_p99_us" => 100, "middleware_bytes" => 8192, "send_cpu_us_per_record" => 5,
-            "queue_bytes_at_1000_records" => 2 * 1024 * 1024 }
+            "queue_bytes_at_1000_records" => 2 * 1024 * 1024, "requests_per_1000_events" => 1, "connections_opened" => 1 }
 puts "Tasalio #{Tasalio::VERSION} on Ruby #{RUBY_VERSION}"
 result.each_value do |group|
   group.each { |name, value| puts format("%-30s %12s%s", name, value, budgets[name] ? "   budget #{budgets[name]}" : "") }
 end
 
+over = counters.filter_map { |name, value| "#{name}: #{value} is over its budget of #{budgets[name]}" if value > budgets.fetch(name) }
 if (dir = flag["--base"])
   before = JSON.parse(IO.popen([RbConfig.ruby, __FILE__, "--lib", File.join(dir, "lib"), "--json"], &:read))
-  over = result.flat_map do |kind, group|
+  over += result.flat_map do |kind, group|
     limit = kind == "counters" ? 1.1 : 2.0
     group.filter_map do |name, value|
       was = before.dig(kind, name)
       "#{name}: #{value}, the base branch has #{was} (limit #{(was * limit).round(2)})" if was&.positive? && value > was * limit
     end
   end
-  puts "against the base branch: #{over.empty? ? "within the gates" : "over"}", over
-  exit 1 unless over.empty?
 end
+puts over.empty? ? "within the gates" : "over:", over
+exit 1 unless over.empty?
