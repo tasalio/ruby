@@ -5,7 +5,7 @@
 ### Behaviour
 
 - Trait values under a key on the built-in list or `redacted_keys` are `[Filtered]`, and tags and span attributes, those of an existing OpenTelemetry setup included, are filtered like error context. Before, all three were sent as given.
-- `redacted_keys` takes Regexps, matched against the key, and the Rails integration keeps the Regexp entries of `filter_parameters`. Before, the params those entries name were sent.
+- `redacted_keys` takes Regexps, matched against the key. Rails `filter_parameters` entries match as Rails matches them: a name anywhere in the key, case-insensitive (`:passw` filters `password`, `:_key` filters `api_key`), a dotted name such as `"user.ssn"` against the nested path, and Regexps too. Before, Regexp entries were dropped and names matched only whole words, so those params were sent.
 - `check_in` sends `fail` for an exit code outside 0–255 and for any other number; before, `-1` went as `0`, a success. It also takes a `Process::Status` (`$?`): its exit code, or `fail` when a signal killed the process.
 - One deadline covers each request to ingest, gzip included. Before, it applied to each socket read, so an ingest answering a byte at a time held the sender far past `request_timeout_ms`.
 - The client keeps one connection to ingest instead of opening a new TCP and TLS connection for every request. A kept connection reset before any answer is retried once on a new one.

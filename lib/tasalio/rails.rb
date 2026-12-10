@@ -124,7 +124,7 @@ module Tasalio
 
     def self.install(client)
       ::Rails.error.subscribe(ErrorSubscriber.new) if Tasalio.integration?("rails")
-      client.redact.concat(::Rails.application.config.filter_parameters.filter_map { |f| Regexp === f ? f : (f.to_s if String === f || Symbol === f) })
+      client.redact.concat(ActiveSupport::ParameterFilter.precompile_filters(::Rails.application.config.filter_parameters).grep(Regexp))
       ActiveSupport.on_load(:active_job) { prepend Tasalio::Rails::ActiveJob } if Tasalio.integration?("active_job")
       ActiveSupport.on_load(:action_cable_channel) { prepend Tasalio::Rails::CableChannel } if Tasalio.integration?("action_cable")
       if Tasalio.integration?("solid_queue")

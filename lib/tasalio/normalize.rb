@@ -19,7 +19,7 @@ module Tasalio
 
     # A JSON-safe copy, bounded by depth, nodes and string bytes, with redacted keys filtered.
     # Anything hostile (cycles, raising accessors, invalid UTF-8, NaN) costs only itself.
-    def copy(value, redact: REDACTED, depth: 3, bytes: 255, nodes: [2000])
+    def copy(value, redact: REDACTED, depth: 3, bytes: 255, nodes: [2000], path: nil)
       nodes[0] -= 1
       return nil if nodes[0].negative?
 
@@ -38,7 +38,8 @@ module Tasalio
           key = text(String === k || Symbol === k ? k.to_s : k.inspect, 128)
           next if out.key?(key)
 
-          out[key] = redacted?(key, redact) ? FILTERED : copy(v, redact: redact, depth: depth - 1, bytes: bytes, nodes: nodes)
+          full = path ? "#{path}.#{key}" : key
+          out[key] = redacted?(key, redact, full) ? FILTERED : copy(v, redact: redact, depth: depth - 1, bytes: bytes, nodes: nodes, path: full)
         end
         out
       when Array
@@ -48,7 +49,7 @@ module Tasalio
         value.each do |v|
           break if nodes[0].negative?
 
-          out << copy(v, redact: redact, depth: depth - 1, bytes: bytes, nodes: nodes)
+          out << copy(v, redact: redact, depth: depth - 1, bytes: bytes, nodes: nodes, path: path)
         end
         out
       when Time then value.utc.iso8601(3)
@@ -81,10 +82,11 @@ module Tasalio
 
     RUNS = Hash.new { |h, r| h[r] = words(r).freeze } # the redact lists are configuration, so this stays small
 
-    def redacted?(key, extra = REDACTED)
+    # A Regexp that names a dot is matched against the key's dotted path, as Rails' ParameterFilter does.
+    def redacted?(key, extra = REDACTED, path = key)
       found = words(key)
       extra.any? do |r|
-        next r.match?(key) if Regexp === r
+        next r.match?(r.source.include?("\\.") ? path : key) if Regexp === r
         next false unless String === r && !(run = RUNS[r]).empty?
 
         run.size == 1 ? found.include?(run[0]) : found.each_cons(run.size).include?(run)
