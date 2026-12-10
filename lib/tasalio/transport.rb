@@ -21,6 +21,7 @@ module Tasalio
     MAX_ATTEMPTS = 10
     MONTHLY = %w[monthly_cap_exceeded monthly_error_cap_exceeded project_monthly_cap_exceeded
                  project_monthly_error_cap_exceeded].freeze
+    RESETS = [IOError, Errno::ECONNRESET, Errno::ECONNABORTED, Errno::EPIPE, OpenSSL::SSL::SSLError].freeze
 
     # data is the record's JSON, serialised once at push; for a check_in it is { "path", "body" }.
     # A plain object, so queue arithmetic is by identity: two identical records are still two.
@@ -86,26 +87,10 @@ module Tasalio
       [secs.to_s.empty? ? nil : secs.to_i, cats.to_s.split(";").map(&:strip)]
     end
 
-    def self.http(method, url, headers, body, timeout)
-      uri = URI(url)
-      was = Thread.current[:tasalio_internal]
-      Thread.current[:tasalio_internal] = true
-      http = Net::HTTP.new(uri.host, uri.port)
-      http.use_ssl = uri.scheme == "https"
-      http.open_timeout = http.read_timeout = http.write_timeout = timeout
-      req = (method == "GET" ? Net::HTTP::Get : Net::HTTP::Post).new(uri)
-      headers.each { |k, v| req[k] = v }
-      req.body = body if body
-      res = Timeout.timeout(timeout) { http.start { http.request(req) } } # net/http's own timeouts are per read
-      [res.code.to_i, res.each_header.to_h, res.body.to_s]
-    ensure
-      Thread.current[:tasalio_internal] = was
-    end
-
     def initialize(client)
       @client = client
       @opts = client.options
-      @send = @opts[:transport] || self.class.method(:http)
+      @send = @opts[:transport] || method(:http)
       @gzip = true
       @responses = {}
       reset
@@ -124,6 +109,8 @@ module Tasalio
       @send_lock = Mutex.new
       @close_lock = Mutex.new
       @thread = nil
+      @http = nil # a forked child leaves its parent's connection alone
+      @http_lock = Mutex.new
     end
 
     def after_fork
@@ -241,6 +228,50 @@ module Tasalio
     end
 
     private
+
+    # One kept-alive connection per client, shared by the sender and the config request (section 15.2).
+    def http(method, url, headers, body, timeout)
+      uri = URI(url)
+      was = Thread.current[:tasalio_internal]
+      Thread.current[:tasalio_internal] = true
+      req = (method == "GET" ? Net::HTTP::Get : Net::HTTP::Post).new(uri)
+      headers.each { |k, v| req[k] = v }
+      req.body = body if body
+      res = Timeout.timeout(timeout) { @http_lock.synchronize { exchange(uri, req, timeout) } } # net/http's own timeouts are per read
+      [res.code.to_i, res.each_header.to_h, res.body.to_s]
+    ensure
+      Thread.current[:tasalio_internal] = was
+    end
+
+    # Under @http_lock. A kept connection the ingest closed as the request went out is retried once on a new one.
+    def exchange(uri, req, timeout)
+      fresh = !@http&.started?
+      res = done = nil
+      begin
+        connect(uri, timeout) if fresh
+        done = @http.request(req) { |r| res = r }
+      rescue *RESETS
+        raise if fresh || res
+
+        fresh = true
+        retry
+      end
+    ensure
+      disconnect unless done
+    end
+
+    def connect(uri, timeout)
+      disconnect
+      @http = Net::HTTP.new(uri.host, uri.port)
+      @http.use_ssl = uri.scheme == "https"
+      @http.open_timeout = @http.read_timeout = @http.write_timeout = timeout
+      @http.keep_alive_timeout = 30 # past flush_interval_ms; a close the server sends is seen before reuse
+      @http.start
+    end
+
+    def disconnect
+      @http.finish if @http&.started?
+    end
 
     def now
       Process.clock_gettime(Process::CLOCK_MONOTONIC)

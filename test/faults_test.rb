@@ -7,17 +7,22 @@ require "rbconfig"
 # The ingest misbehaves in every way we know; the app's responses and latency must not notice.
 class FaultsTest < Minitest::Test
   class Stub
-    attr_reader :port
+    attr_reader :port, :connections
 
     def initialize(mode)
       @mode = mode
       @seen = Queue.new
+      @connections = 0
       @server = TCPServer.new("127.0.0.1", 0)
       @port = @server.addr[1]
       return @server.close if mode == :down
 
       Thread.new do
-        loop { Thread.new(@server.accept) { |s| serve(s) } }
+        loop do
+          s = @server.accept
+          @connections += 1
+          Thread.new(s) { |c| serve(c) }
+        end
       rescue IOError
         nil
       end
@@ -36,17 +41,33 @@ class FaultsTest < Minitest::Test
 
     private
 
+    # :keep answers every request on one connection; :stale resets a kept connection's second request unanswered.
     def serve(s)
       return s.setsockopt(Socket::SOL_SOCKET, Socket::SO_LINGER, [1, 0].pack("ii")) if @mode == :reset
 
-      head = +""
-      head << s.readpartial(4096) until head.include?("\r\n\r\n")
-      head, body = head.split("\r\n\r\n", 2)
-      length = head[/content-length: *(\d+)/i, 1].to_i
-      body = body.b
-      body << s.read(length - body.bytesize) if body.bytesize < length
-      path = head[/\A\w+ ([^ ?]+)/, 1]
-      @seen << [path, head.match?(/content-encoding: *gzip/i) ? Zlib.gunzip(body) : body]
+      served = 0
+      loop do
+        head = +""
+        head << s.readpartial(4096) until head.include?("\r\n\r\n")
+        head, body = head.split("\r\n\r\n", 2)
+        length = head[/content-length: *(\d+)/i, 1].to_i
+        body = body.b
+        body << s.read(length - body.bytesize) if body.bytesize < length
+        path = head[/\A\w+ ([^ ?]+)/, 1]
+        @seen << [path, head.match?(/content-encoding: *gzip/i) ? Zlib.gunzip(body) : body]
+        served += 1
+        break s.setsockopt(Socket::SOL_SOCKET, Socket::SO_LINGER, [1, 0].pack("ii")) if @mode == :stale && served == 2
+        break answer(s, path) unless %i[keep stale].include?(@mode)
+
+        reply(s, path.start_with?("/v1/batch", "/v1/errors") ? 202 : 200, "", close: false)
+      end
+    rescue StandardError
+      nil
+    ensure
+      s.close
+    end
+
+    def answer(s, path)
       case @mode
       when :ok then reply(s, path.start_with?("/v1/batch", "/v1/errors") ? 202 : 200)
       when :slow then sleep(10) && reply(s, 200)
@@ -58,14 +79,10 @@ class FaultsTest < Minitest::Test
         100.times { sleep(0.1) && s.write(" ") }
       else reply(s, @mode)
       end
-    rescue StandardError
-      nil
-    ensure
-      s.close
     end
 
-    def reply(s, status, extra = "")
-      s.write("HTTP/1.1 #{status} X\r\nContent-Type: application/json\r\n#{extra}Content-Length: 2\r\nConnection: close\r\n\r\n{}")
+    def reply(s, status, extra = "", close: true)
+      s.write("HTTP/1.1 #{status} X\r\nContent-Type: application/json\r\n#{extra}Content-Length: 2\r\n#{"Connection: close\r\n" if close}\r\n{}")
     end
   end
 
@@ -121,6 +138,28 @@ class FaultsTest < Minitest::Test
     t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     assert_raises(Timeout::Error) { client.transport.request("POST", "/v1/batch", {}, "{}") }
     assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - t, :<, 0.75, "one deadline per request, however slowly the body comes"
+  ensure
+    stub&.close
+  end
+
+  def test_one_kept_alive_connection_serves_every_flush
+    stub = Stub.new(:keep)
+    client = Tasalio::Client.new(key: "tsl_sk_test", host: stub.url, flush_interval_ms: 60_000)
+    10.times do |i|
+      client.capture_message("flush #{i}")
+      assert client.flush
+    end
+    assert client.close
+    assert_equal 10, stub.messages.size
+    assert_equal 1, stub.connections
+  ensure
+    stub&.close
+  end
+
+  def test_a_kept_connection_the_ingest_dropped_is_retried_once_on_a_new_one
+    stub = Stub.new(:stale)
+    client = Tasalio::Client.new(key: "tsl_sk_test", host: stub.url, flush_interval_ms: 60_000)
+    3.times { assert_equal 202, client.transport.request("POST", "/v1/batch", {}, "{}")[0] }
   ensure
     stub&.close
   end
