@@ -84,6 +84,7 @@ module Tasalio
     def redacted?(key, extra = REDACTED)
       found = words(key)
       extra.any? do |r|
+        next r.match?(key) if Regexp === r
         next false unless String === r && !(run = RUNS[r]).empty?
 
         run.size == 1 ? found.include?(run[0]) : found.each_cons(run.size).include?(run)

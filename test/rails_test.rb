@@ -46,7 +46,7 @@ class RailsTest < Minitest::Test
     config.action_dispatch.show_exceptions = :all
     config.consider_all_requests_local = false
     config.active_support.deprecation = :silence
-    config.filter_parameters += [:card_pin]
+    config.filter_parameters += [:card_pin, /\Arouting_no\z/]
     config.middleware.use Warden::Manager
   end
 
@@ -105,6 +105,13 @@ class RailsTest < Minitest::Test
     assert_equal "/things/:id", e.dig("context", "$route")
     assert_equal ["acme", "[Filtered]"], [e.dig("context", "tenant"), e.dig("context", "card_pin")], "Rails.error context, filter_parameters"
     assert e.dig("exceptions", 0, "stack").last["in_app"]
+  end
+
+  def test_filter_parameters_patterns_filter_too
+    Tasalio.capture_message("routed", context: { "routing_no" => "021000021", "routing" => "eu" })
+    assert Tasalio.flush
+    e = RECORDER.items("/v1/errors", "errors").find { |x| x.dig("exceptions", 0, "value") == "routed" }
+    assert_equal ["[Filtered]", "eu"], e["context"].values_at("routing_no", "routing")
   end
 
   def test_event_log_and_spans_carry_the_request

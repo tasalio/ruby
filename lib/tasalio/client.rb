@@ -49,7 +49,7 @@ module Tasalio
       @span_key = :"tasalio_span_#{object_id}"
       @options = { logger: Hash === options ? options[:logger] || options["logger"] : nil }
       @options = parse(options, defaults)
-      @event_redact = Normalize::REDACTED + @options[:redacted_keys].select { |k| String === k || Symbol === k }.map(&:to_s)
+      @event_redact = Normalize::REDACTED + @options[:redacted_keys].filter_map { |k| Regexp === k ? k : (k.to_s if String === k || Symbol === k) }
       @redact = @event_redact.dup
       @root = Scope.new(self)
       seed(@options[:initial_scope])
