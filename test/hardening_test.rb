@@ -372,7 +372,8 @@ class HardeningTest < Minitest::Test
   end
 
   def test_a_log_that_finds_no_log_or_span_to_evict_is_itself_dropped
-    c, rec = client(max_queue_bytes: 900, flush_at: 10_000)
+    # The release is set so the cap measures the same records wherever this runs: CI's GITHUB_SHA would add 40 bytes to each.
+    c, rec = client(max_queue_bytes: 900, flush_at: 10_000, release: "1.0.0")
     2.times { |i| c.track("event#{i}", note: "e" * 200) }
     c.logger.info("l" * 400)
     assert c.flush
