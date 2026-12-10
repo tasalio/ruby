@@ -96,7 +96,7 @@ module Tasalio
       req = (method == "GET" ? Net::HTTP::Get : Net::HTTP::Post).new(uri)
       headers.each { |k, v| req[k] = v }
       req.body = body if body
-      res = http.start { http.request(req) }
+      res = Timeout.timeout(timeout) { http.start { http.request(req) } } # net/http's own timeouts are per read
       [res.code.to_i, res.each_header.to_h, res.body.to_s]
     ensure
       Thread.current[:tasalio_internal] = was
@@ -343,13 +343,14 @@ module Tasalio
     end
 
     def post(endpoint, json, gzip)
+      deadline = [@deadline, now + (@opts[:request_timeout_ms] / 1000.0)].min # compression counts against it
       headers = { "Content-Type" => "application/json", "Authorization" => "Bearer #{@opts[:key]}" }
       body = json
       if gzip && json.bytesize > 1024
         body = Zlib.gzip(json)
         headers["Content-Encoding"] = "gzip"
       end
-      request("POST", endpoint, headers, body, @deadline)
+      request("POST", endpoint, headers, body, deadline)
     rescue StandardError, Timeout::Error => e
       @client.debug("#{endpoint} failed: #{e.class}: #{Tasalio::Errors.message(e)}")
       [0, {}, ""]

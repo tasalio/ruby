@@ -53,6 +53,9 @@ class FaultsTest < Minitest::Test
       when :garbage then s.write("\x00\xFFnot http at all\r\n\r\n".b)
       when 429 then reply(s, 429, "Retry-After: 60\r\n")
       when 413 then sleep(0.03) && reply(s, 413) # each split half costs a round trip; close must still keep its budget
+      when :drip
+        s.write("HTTP/1.1 202 X\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n")
+        100.times { sleep(0.1) && s.write(" ") }
       else reply(s, @mode)
       end
     rescue StandardError
@@ -110,6 +113,16 @@ class FaultsTest < Minitest::Test
     ensure
       stub&.close
     end
+  end
+
+  def test_a_dripping_ingest_is_cut_off_at_request_timeout_ms
+    stub = Stub.new(:drip)
+    client = Tasalio::Client.new(key: "tsl_sk_test", host: stub.url, request_timeout_ms: 500)
+    t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    assert_raises(Timeout::Error) { client.transport.request("POST", "/v1/batch", {}, "{}") }
+    assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - t, :<, 0.75, "one deadline per request, however slowly the body comes"
+  ensure
+    stub&.close
   end
 
   def test_ok_ingest_receives_everything
