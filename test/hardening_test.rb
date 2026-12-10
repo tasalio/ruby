@@ -599,14 +599,14 @@ class HardeningTest < Minitest::Test
     c, rec = client
     c.push_span("traceId" => "a" * 32, "spanId" => "b" * 16, "name" => "GET", "kind" => 3,
                 "attributes" => Tasalio.otlp_attributes(
-                  "url.full" => "https://user:pw@api.example.com/users/48213?token=abc", "url.query" => "token=abc",
+                  "url.full" => "https://user:pw@api.example.com/users/48213?token=abc", "url.query" => "token=secret123",
                   "http.request.header.authorization" => "Bearer abcdefghijklmnop", "http.request.header.x-shop-key" => "k-1",
                   "db.statement" => "SELECT * FROM users WHERE email = 'a@b.co' AND id = 42 AND note = $q$it's$q$",
                   "session.id" => "s-1", "plain" => "x" * 3000
                 ))
     assert c.flush
     got = attrs(rec.spans.first)
-    assert_equal ["https://api.example.com/users/*", "[Filtered]", "[Filtered]", "[Filtered]",
+    assert_equal ["https://api.example.com/users/*", "token=[Filtered]", "[Filtered]", "[Filtered]",
                   "SELECT * FROM users WHERE email = ? AND id = ? AND note = ?", "s-1", 2048],
                  [*got.values_at("url.full", "url.query", "http.request.header.authorization", "http.request.header.x-shop-key",
                                  "db.statement", "session.id"), got["plain"].bytesize]

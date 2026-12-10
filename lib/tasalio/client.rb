@@ -46,6 +46,7 @@ module Tasalio
     LONG_VALUES = %w[exception.stacktrace db.query.text db.statement].freeze
     SQL = %w[db.query.text db.statement].freeze
     URLS = %w[url.full http.url].freeze
+    PATHS = %w[url.path http.target].freeze
     STARTED = /\A(Started [A-Z]+ ".*" for )\S+/
     MAX_SPANS = 1000
     DEDUPE_WINDOW = 2.0
@@ -1134,10 +1135,11 @@ module Tasalio
       return attribute if IDENTITY.include?(key)
 
       text = value["stringValue"]
-      if key == "url.query" || @redact.key?(key) || (key.include?(".header.") && Normalize::SECRET_HEADER.match?(key))
+      if @redact.key?(key) || (key.include?(".header.") && Normalize::SECRET_HEADER.match?(key))
         text = Normalize::FILTERED
       elsif String === text
         text = Normalize.url(text) if URLS.include?(key)
+        text = Normalize.path(text) if PATHS.include?(key)
         text = Normalize.sql(text) if SQL.include?(key)
         text = @redact.clip(text, LONG_VALUES.include?(key) ? 16_384 : 2048)
       else

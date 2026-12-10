@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.1 (unreleased)
+
+### Behaviour
+
+- `url.path` and `http.target` on any span, an existing OpenTelemetry setup's included, are reduced like a request path, so a token in a path segment or a query is not sent. `url.query` passes the value patterns, so `token=…` and a card number become `[Filtered]` and the rest of the query stays; before, the whole value was `[Filtered]`.
+
 ## 0.3.0
 
 ### Behaviour

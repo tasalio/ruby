@@ -100,4 +100,16 @@ class IntegrationsTest < Minitest::Test
     error = RECORDER.errors.find { |x| x.dig("exceptions", 0, "value") == "inside otel" }
     assert_equal span["traceId"], error["trace_id"], "errors link to the OpenTelemetry trace"
   end
+
+  def test_opentelemetry_span_urls_lose_token_segments_and_secrets
+    url = "https://x.test/reset/abcdef0123456789abcdef?token=secret123&card=4111111111111111"
+    OpenTelemetry.tracer_provider.tracer("app").in_span(
+      "GET reset", attributes: { "url.full" => url, "http.url" => url, "url.path" => "/reset/abcdef0123456789abcdef",
+                                 "http.target" => "/reset/abcdef0123456789abcdef?token=secret123", "url.query" => "token=secret123&card=4111111111111111" }
+    ) { nil }
+    assert Tasalio.flush
+    span = RECORDER.spans.find { |s| s["name"] == "GET reset" }
+    assert_equal ["https://x.test/reset/*", "https://x.test/reset/*", "/reset/*", "/reset/*", "token=[Filtered]&card=[Filtered]"],
+                 %w[url.full http.url url.path http.target url.query].map { |k| attr(span, k) }
+  end
 end
