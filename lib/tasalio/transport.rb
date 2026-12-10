@@ -214,6 +214,8 @@ module Tasalio
           @cv.signal
         end
         @closed = ok
+        disconnect_idle
+        ok
       end
     end
 
@@ -257,7 +259,7 @@ module Tasalio
         retry
       end
     ensure
-      disconnect unless done
+      disconnect unless done && @closed.nil?
     end
 
     def connect(uri, timeout)
@@ -271,6 +273,13 @@ module Tasalio
 
     def disconnect
       @http.finish if @http&.started?
+    end
+
+    # A request still running when the client closes disconnects itself, as it sees @closed.
+    def disconnect_idle
+      disconnect if @http_lock.try_lock
+    ensure
+      @http_lock.unlock if @http_lock.owned?
     end
 
     def now

@@ -9,10 +9,13 @@ class FaultsTest < Minitest::Test
   class Stub
     attr_reader :port, :connections
 
+    def ended = @ended.size
+
     def initialize(mode)
       @mode = mode
       @seen = Queue.new
       @connections = 0
+      @ended = Queue.new
       @server = TCPServer.new("127.0.0.1", 0)
       @port = @server.addr[1]
       return @server.close if mode == :down
@@ -65,6 +68,7 @@ class FaultsTest < Minitest::Test
       nil
     ensure
       s.close
+      @ended << 1
     end
 
     def answer(s, path)
@@ -152,6 +156,18 @@ class FaultsTest < Minitest::Test
     assert client.close
     assert_equal 10, stub.messages.size
     assert_equal 1, stub.connections
+  ensure
+    stub&.close
+  end
+
+  def test_close_closes_the_kept_connection
+    stub = Stub.new(:keep)
+    client = Tasalio::Client.new(key: "tsl_sk_test", host: stub.url, flush_interval_ms: 60_000)
+    client.capture_message("before close")
+    assert client.close
+    t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    sleep(0.01) until stub.ended == stub.connections || Process.clock_gettime(Process::CLOCK_MONOTONIC) - t > 2
+    assert_equal [1, 1], [stub.connections, stub.ended]
   ensure
     stub&.close
   end
