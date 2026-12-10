@@ -71,7 +71,10 @@ module Tasalio
   # OTLP attributes from any map, at most the 128 ingest takes, running none of the app's code: a value that is not
   # plain data is its class name. A nested map or list is JSON, filtered by redact; Client#seal filters and cuts the rest.
   def self.otlp_attributes(map, redact = nil)
-    map.first(128).filter_map do |k, v|
+    out = []
+    map.each do |k, v|
+      break if out.size == 128
+
       value = case v
               when nil then next
               when true, false then { "boolValue" => v }
@@ -80,10 +83,11 @@ module Tasalio
               when Hash, Array then { "stringValue" => JSON.generate(Normalize.copy(v, redact: redact, bytes: 1024)) }
               else { "stringValue" => Normalize.text(v, 16_384 + Redact::SLACK) }
               end
-      { "key" => Normalize.text(k, 255), "value" => value }
+      out << { "key" => Normalize.text(k, 255), "value" => value }
     rescue StandardError, SystemStackError
       nil
     end
+    out
   end
 
   # Net::HTTP: a CLIENT span per request, and traceparent and baggage to the propagation targets.

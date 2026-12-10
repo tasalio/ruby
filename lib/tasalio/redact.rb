@@ -39,12 +39,14 @@ module Tasalio
         s.size.between?(15, 34) && (s[4..] + s[0, 4]).each_char.reduce(0) { |r, c| ((r * (c > "9" ? 100 : 10)) + c.to_i(36)) % 97 } == 1
       end
     }.freeze
-    # RE2 as Ruby reads it: ASCII classes and word boundaries, $ as the end of the text.
+    # RE2 as Ruby reads it: ASCII classes and word boundaries, $ as the end of the text. An open run at the start of a
+    # group the replacement keeps is left out: the result is the same, and a line is ruled out without trying every
+    # start in every word.
     COMPILED = PATTERNS.map do |_, source, flags, replace, check|
+      source = source.sub(/\A\(\[[^\]]+\]\*/, "(") if replace.start_with?("$1")
       [Regexp.new("(?a:#{source.gsub(/(?<!\\)\$/, '\\z')})", flags.include?("i") ? Regexp::IGNORECASE : 0),
        replace.gsub(/\$(\d)/, '\\\\\1'), CHECKS[check]].freeze
     end.freeze
-    ANY = Regexp.union(COMPILED.map(&:first))
 
     def self.words(key) = key.gsub(/([a-z0-9])([A-Z])|([A-Z])([A-Z][a-z])/, '\1\3 \2\4').downcase.scan(/[^\s_.-]+/)
 
@@ -82,8 +84,6 @@ module Tasalio
       return string if string.bytesize < MIN_BYTES
 
       string = string.gsub(@literal, FILTERED) if @literal&.match?(string)
-      return string unless ANY.match?(string)
-
       COMPILED.each do |pattern, replace, check|
         next unless pattern.match?(string)
 
@@ -99,6 +99,13 @@ module Tasalio
     # Redact before cutting: a secret that straddles the limit cannot slip past its pattern.
     def clip(value, bytes)
       Normalize.cut(text(Normalize.text(value, bytes + SLACK)), bytes)
+    end
+
+    # A line of source, cut to 256 bytes. The same lines come back with every error from one place, so what each
+    # became is kept, for the 2,000 seen last.
+    def line(string)
+      @lines = {} if (@lines ||= {}).size > 2000
+      @lines[string] ||= clip(string, 256)
     end
 
     private

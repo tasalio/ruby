@@ -17,8 +17,8 @@ require_relative "tasalio/middleware"
 
 module Tasalio
   INIT = Mutex.new
-  DEFAULT_INTEGRATIONS = %w[net_http uncaught rake warden sidekiq sidekiq_cron otel rails active_job action_cable solid_queue
-                            rails_logger notifications].freeze
+  DEFAULT_INTEGRATIONS = %w[net_http uncaught rake warden sidekiq sidekiq_cron resque otel rails active_job action_cable
+                            solid_queue rails_logger notifications].freeze
 
   class << self
     attr_reader :client
@@ -156,6 +156,7 @@ module Tasalio
         "rake" => -> { defined?(::Rake::Application) && ::Rake::Application.prepend(RakeTask) },
         "warden" => -> { defined?(::Warden::Manager) && ::Warden::Manager.after_set_user { |user, *| warden_user(user) } },
         "sidekiq" => -> { defined?(::Sidekiq) && require_relative("tasalio/sidekiq") && Tasalio::Sidekiq.install },
+        "resque" => -> { defined?(::Resque::Job) && require_relative("tasalio/resque") && Tasalio::Resque.install },
         "otel" => -> { defined?(::OpenTelemetry::SDK) && require_relative("tasalio/otel") && Tasalio::OTel.install(client) }
       }
       steps.each { |name, step| setup(client, name, step) if integration?(name) }

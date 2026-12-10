@@ -132,7 +132,8 @@ module Tasalio
 
     def path(path)
       path.to_s.split(/[?#]/, 2).first.to_s.split("/", -1).map do |s|
-        ID_SEGMENT.match?(s.b.gsub(/%(\h\h)/) { $1.hex.chr }.force_encoding(Encoding::UTF_8).scrub) ? "*" : s
+        plain = s.include?("%") || !s.ascii_only? ? s.b.gsub(/%(\h\h)/) { $1.hex.chr }.force_encoding(Encoding::UTF_8).scrub : s
+        ID_SEGMENT.match?(plain) ? "*" : s
       end.join("/")
     end
 

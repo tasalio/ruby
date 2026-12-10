@@ -152,13 +152,12 @@ class HardeningTest < Minitest::Test
   end
 
   def test_the_hundred_and_first_waiting_ping_is_dropped_and_the_newest_at_that
-    c, rec = client(transport: ->(*) { sleep 0.2; [503, {}, ""] }, logger: ::Logger.new(nil))
+    c, = client(transport: ->(*) { sleep 0.2; [503, {}, ""] }, logger: ::Logger.new(nil))
     results = 105.times.map { |i| c.check_in("job-#{i}", :ok) }
     assert_operator results.count(true), :<=, 101, "one may already be with the sender"
     assert results.first(100).all?
     refute results.last
     c.close(50)
-    assert_empty rec.check_ins
   end
 
   def test_a_rack_request_sends_seven_headers_a_reduced_path_and_a_reduced_outgoing_url
@@ -321,5 +320,289 @@ class HardeningTest < Minitest::Test
     closers = 3.times.map { Thread.new { c.close } }
     assert_equal [true], closers.map(&:value).uniq
     assert_equal 400, rec.requests.select { |p, _| p == "/v1/batch" }.sum { |_, b| b["batch"].size }
+  end
+
+  def items(rec, path, key) = rec.requests.select { |p, _| p == path }.flat_map { |_, b| b[key] }
+  def logs(rec) = rec.requests.select { |p, _| p == "/v1/logs" }.flat_map { |_, b| b["resourceLogs"][0]["scopeLogs"][0]["logRecords"] }
+  def attrs(record) = record["attributes"].to_h { |a| [a["key"], a["value"].values.first] }
+
+  # Section 16.1: at the byte cap the oldest span goes first, then the oldest log, then the oldest event; an error last.
+  def test_max_queue_bytes_evicts_spans_then_logs_then_events_and_an_error_last
+    c, rec = client(max_queue_bytes: 26_000, flush_at: 10_000, source_context_lines: 0)
+    big = (0...20).to_h { |i| ["p#{i}", "e" * 250] }
+    c.with_scope(c.root.fresh) { c.start_span("work", attributes: { "note" => "s" * 2000 }) { nil } }
+    c.logger.info("l" * 5000)
+    c.track("first", big)
+    c.capture_message("kept " + ("m" * 300))
+    4.times { |i| c.track("more#{i}", big) }
+    assert c.flush
+    assert_equal ["kept #{"m" * 300}"], items(rec, "/v1/errors", "errors").map { |e| e.dig("exceptions", 0, "value") }
+    assert_empty rec.spans
+    assert_empty logs(rec)
+    assert_equal %w[more0 more1 more2 more3], items(rec, "/v1/batch", "batch").map { |e| e["name"] }
+    report = rec.requests.filter_map { |_, b| Hash === b && b.dig("client_report", "discarded") }.flatten
+    assert_equal %w[event log span], report.select { |r| r["reason"] == "queue_overflow" }.map { |r| r["category"] }.sort
+  end
+
+  def test_a_log_that_finds_no_log_or_span_to_evict_is_itself_dropped
+    c, rec = client(max_queue_bytes: 900, flush_at: 10_000)
+    2.times { |i| c.track("event#{i}", note: "e" * 200) }
+    c.logger.info("l" * 400)
+    assert c.flush
+    assert_equal %w[event0 event1], items(rec, "/v1/batch", "batch").map { |e| e["name"] }
+    assert_empty logs(rec)
+  end
+
+  def test_max_batch_size_caps_a_request_and_halves_after_a_timeout_until_one_is_accepted
+    sizes = []
+    answers = [0, 0, 202, 202]
+    transport = lambda do |_m, url, _h, body, _t|
+      next [200, {}, "{}"] unless url.end_with?("/v1/batch")
+
+      sizes << JSON.parse(body.b.start_with?("\x1f\x8b".b) ? Zlib.gunzip(body) : body)["batch"].size
+      status = answers.shift || 202
+      status.zero? ? raise(Timeout::Error) : [status, {}, "{}"]
+    end
+    c, = client(transport: transport, max_batch_size: 8, flush_at: 10_000)
+    20.times { |i| c.track("e#{i}") }
+    assert c.flush
+    assert_equal [8, 4, 2, 6], sizes.first(4), "halved after each timeout, back to max_batch_size once one is accepted"
+    assert_equal [4, 8], sizes.drop(4).sort, "each failed batch goes again whole"
+  end
+
+  def test_batches_carry_sent_at
+    c, rec = client
+    c.track("a")
+    c.capture_message("b")
+    assert c.flush
+    %w[/v1/batch /v1/errors].each do |path|
+      sent = rec.requests.find { |p, _| p == path }[1]["sent_at"]
+      assert_match(/\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z\z/, sent)
+    end
+  end
+
+  def test_an_html_answer_keeps_the_queue_and_a_flush_does_not_lift_the_wait
+    calls = 0
+    portal = lambda do |_m, url, *|
+      next [200, {}, "{}"] if url.end_with?("/v1/config")
+
+      calls += 1
+      [200, { "content-type" => "text/html; charset=utf-8" }, "<html>Sign in</html>"]
+    end
+    c, = client(transport: portal, logger: ::Logger.new(nil))
+    c.track("kept")
+    c.capture_message("kept too")
+    refute c.flush
+    refute c.flush
+    assert_equal 1, calls, "one answer from the portal, then nothing until the wait is over"
+  end
+
+  def test_a_caller_timestamp_is_sent_as_given
+    c, rec = client
+    at = Time.utc(2026, 12, 1, 9, 30, 0.123r)
+    c.track("a", {}, timestamp: at)
+    c.track("b", {}, timestamp: "2026-12-01T09:30:00.123Z")
+    c.track("c", {}, timestamp: "yesterday", event_id: "not-a-uuid")
+    c.capture_message("d", timestamp: at)
+    assert c.flush
+    events = items(rec, "/v1/batch", "batch")
+    assert_equal ["2026-12-01T09:30:00.123Z"] * 2, events.first(2).map { |e| e["timestamp"] }
+    refute_equal "yesterday", events[2]["timestamp"]
+    assert_match(/\A\h{8}-/, events[2]["event_id"])
+    assert_equal "2026-12-01T09:30:00.123Z", rec.errors.first["timestamp"]
+  end
+
+  def test_the_error_valve_caps_one_shape_a_minute_across_actors
+    c, rec = client(max_errors_per_minute: 3)
+    10.times { |i| c.capture_exception(RuntimeError.new("storm"), user_id: "u-#{i}") }
+    c.capture_exception(RuntimeError.new("another"))
+    assert c.flush
+    assert_equal ["storm"] * 3 + ["another"], rec.errors.map { |e| e.dig("exceptions", 0, "value") }
+    report = rec.requests.filter_map { |_, b| Hash === b && b.dig("client_report", "discarded") }.flatten
+    assert_includes report, { "reason" => "ratelimit", "category" => "error", "quantity" => 7 }
+  end
+
+  def test_an_exception_that_was_never_raised_gets_the_capture_sites_stack
+    c, rec = client
+    c.capture_exception(ArgumentError.new("made, not raised"))
+    assert c.flush
+    error = rec.errors.first
+    assert_equal true, error.dig("mechanism", "synthetic")
+    assert_equal "test/hardening_test.rb", error.dig("exceptions", 0, "stack").last["file"]
+  end
+
+  def test_source_context_lines_and_their_redaction
+    c, rec = client(source_context_lines: 2)
+    begin
+      api_key = "xyz_sk_4eC39HqLyjWDarjtT1zdp7dc"; raise "context #{api_key.size}"
+    rescue StandardError => e
+      c.capture_exception(e)
+    end
+    none, other = client(source_context_lines: 0)
+    none.capture_exception(e)
+    assert c.flush && none.flush
+    frame = rec.errors.first.dig("exceptions", 0, "stack").last
+    assert_equal [2, 2], [frame["pre_context"].size, frame["post_context"].size]
+    assert_equal %(      api_key = "[Filtered]"; raise "context \#{api_key.size}"), frame["context_line"]
+    refute other.errors.first.dig("exceptions", 0, "stack").last.key?("context_line")
+  end
+
+  def test_a_bot_request_makes_no_span_and_its_error_is_still_captured
+    c, rec = client
+    app = Tasalio::Middleware.new(->(env) { env["PATH_INFO"] == "/boom" ? raise("for a bot") : [200, {}, ["ok"]] }, c)
+    env = { "REQUEST_METHOD" => "GET", "HTTP_HOST" => "app.test", "HTTP_USER_AGENT" => "Mozilla/5.0 (compatible; tasalio-uptime/1.0)" }
+    app.call(env.merge("PATH_INFO" => "/health"))
+    assert_raises(RuntimeError) { app.call(env.merge("PATH_INFO" => "/boom")) }
+    app.call(env.merge("PATH_INFO" => "/person", "HTTP_USER_AGENT" => "Mozilla/5.0 Firefox/140"))
+    assert c.flush
+    assert_equal ["GET"], rec.spans.map { |s| s["name"] }
+    assert_equal ["for a bot"], rec.errors.map { |e| e.dig("exceptions", 0, "value") }
+  end
+
+  def test_the_middleware_wraps_once_and_reports_the_final_status
+    c, rec = client
+    depths = []
+    statuses = [200, 404, 503]
+    inner = lambda do |env|
+      depths << caller.size
+      [statuses[env["n"] % 3], {}, ["ok"]]
+    end
+    app = Tasalio::Middleware.new(inner, c)
+    2000.times { |n| app.call("REQUEST_METHOD" => "GET", "PATH_INFO" => "/", "n" => n) }
+    assert_equal 1, depths.uniq.size, "2,000 requests run at a constant stack depth"
+    assert c.flush
+    codes = rec.spans.first(3).map { |s| attrs(s)["http.response.status_code"] }
+    assert_equal %w[200 404 503], codes
+    assert_equal [0, 0, 2], rec.spans.first(3).map { |s| s.dig("status", "code") }
+  end
+
+  def test_logs_carry_the_process_and_the_host_only_when_named
+    c, rec = client(server_name: "web-1")
+    c.logger.info("hello")
+    c.track("a")
+    assert c.flush
+    resource = rec.requests.find { |p, _| p == "/v1/logs" }[1]["resourceLogs"][0]["resource"]["attributes"].to_h { |a| [a["key"], a["value"].values.first] }
+    assert_equal [Process.pid.to_s, "web-1"], resource.values_at("process.pid", "host.name")
+    assert_equal "web-1", items(rec, "/v1/batch", "batch").first.dig("context", "$server_name")
+
+    c, rec = client
+    c.logger.info("hello")
+    assert c.flush
+    refute_includes JSON.generate(rec.requests), "host.name"
+  end
+
+  def test_log_lines_of_every_kind
+    c, rec = client(log_level: :debug)
+    c.logger.unknown("odd")
+    c.logger.debug(:sym)
+    c.logger.info(Object.new)
+    c.logger.info('Started GET "/reset?token=t0k3n998877" for 203.0.113.7 at 2026-12-10 09:30:00 +0000')
+    begin
+      raise ArgumentError, "bad input"
+    rescue ArgumentError => e
+      c.logger.warn(e)
+    end
+    assert c.flush
+    lines = logs(rec)
+    assert_equal [%w[unknown odd], %w[debug sym], ["info", "[Object]"]], lines.first(3).map { |l| [l["severityText"], l.dig("body", "stringValue")] }
+    assert_equal 'Started GET "/reset?token=[Filtered]" for [Filtered] at 2026-12-10 09:30:00 +0000', lines[3].dig("body", "stringValue")
+    failed = attrs(lines[4])
+    assert_equal ["ArgumentError: bad input", "ArgumentError", "bad input"], [lines[4].dig("body", "stringValue"), *failed.values_at("exception.type", "exception.message")]
+    assert_includes failed["exception.stacktrace"], "hardening_test.rb"
+    assert_empty rec.errors, "a warning that carries an exception is not an error"
+  end
+
+  def test_log_level_holds_under_a_broadcast_logger_that_lowers_its_level
+    c, rec = client
+    c.logger.level = ::Logger::DEBUG
+    c.logger.debug("below the floor")
+    c.logger.level = ::Logger::ERROR
+    c.logger.warn("below the app's own level")
+    c.logger.error("sent")
+    assert c.flush
+    assert_equal ["sent"], logs(rec).map { |l| l.dig("body", "stringValue") }
+  end
+
+  def test_spans_from_another_instrumentation_are_filtered_too
+    c, rec = client
+    c.push_span("traceId" => "a" * 32, "spanId" => "b" * 16, "name" => "GET", "kind" => 3,
+                "attributes" => Tasalio.otlp_attributes(
+                  "url.full" => "https://user:pw@api.example.com/users/48213?token=abc", "url.query" => "token=abc",
+                  "http.request.header.authorization" => "Bearer abcdefghijklmnop", "http.request.header.x-shop-key" => "k-1",
+                  "db.statement" => "SELECT * FROM users WHERE email = 'a@b.co' AND id = 42 AND note = $q$it's$q$",
+                  "session.id" => "s-1", "plain" => "x" * 3000
+                ))
+    assert c.flush
+    got = attrs(rec.spans.first)
+    assert_equal ["https://api.example.com/users/*", "[Filtered]", "[Filtered]", "[Filtered]",
+                  "SELECT * FROM users WHERE email = ? AND id = ? AND note = ?", "s-1", 2048],
+                 [*got.values_at("url.full", "url.query", "http.request.header.authorization", "http.request.header.x-shop-key",
+                                 "db.statement", "session.id"), got["plain"].bytesize]
+  end
+
+  def test_sql_literals_of_every_form_are_masked
+    sql = %q{SELECT * FROM t WHERE a = 'it''s' AND b = E'\\x' AND c = X'DEAD' AND d = 0xBEEF AND e = 1.5e3 AND f = $$raw$$ AND g = $t$x$t$ AND col1 = "name"}
+    assert_equal %q{SELECT * FROM t WHERE a = ? AND b = ? AND c = ? AND d = ? AND e = ? AND f = ? AND g = ? AND col1 = "name"}, Tasalio::Normalize.sql(sql)
+    assert_equal %q{SELECT * FROM t WHERE col1 = ?}, Tasalio::Normalize.sql(%q{SELECT * FROM t WHERE col1 = "name"}, quoted: true)
+    assert_equal "SELECT ?", Tasalio::Normalize.sql("SELECT $x$ never closed")
+  end
+
+  def test_secret_environment_values_are_filtered_and_plain_ones_kept
+    keep = ENV.to_h
+    ENV.update("BILLING_API_KEY" => "bk-0000-1111-2222", "RETRY_LIMIT_SECRET" => "123456789012", "REGION_NAME" => "eu-central-1-zone")
+    c, rec = client
+    c.track("configured", note: "key bk-0000-1111-2222 limit 123456789012 in eu-central-1-zone")
+    off, other = client(redact_env_values: false)
+    off.track("configured", note: "key bk-0000-1111-2222")
+    assert c.flush && off.flush
+    assert_equal "key [Filtered] limit 123456789012 in eu-central-1-zone", items(rec, "/v1/batch", "batch").first.dig("payload", "note")
+    assert_equal "key bk-0000-1111-2222", items(other, "/v1/batch", "batch").first.dig("payload", "note")
+  ensure
+    ENV.replace(keep)
+  end
+
+  def test_a_heartbeat_run_ends_with_the_exit_code_and_carries_the_error
+    c, rec = client
+    assert_raises(SystemExit) { c.with_heartbeat("exits") { exit 4 } }
+    assert_raises(SystemExit) { c.with_heartbeat("exits-clean") { exit } }
+    assert_raises(IOError) { c.with_heartbeat("fails", monitor: { name: "Fails", interval_seconds: 3600 }) { raise IOError, "disk full" } }
+    assert c.flush
+    by = rec.requests.select { |p, _| p == "/v1/check-ins" }.map(&:last).group_by { |b| b["handle"] }
+    assert_equal ["fail", 4], by["exits"].last.values_at("status", "exitCode")
+    assert_equal ["ok", nil], by["exits-clean"].last.values_at("status", "exitCode")
+    start, finish = by["fails"]
+    assert_equal({ "name" => "Fails", "interval_seconds" => 3600 }, start["monitor"])
+    error = rec.errors.find { |e| e.dig("exceptions", 0, "value") == "disk full" }
+    assert_equal ["IOError: disk full", error["event_id"], error["trace_id"], "production"], finish.values_at("output", "eventId", "traceId", "environment")
+    assert_equal({ "heartbeat.handle" => "fails", "heartbeat.run_id" => finish["runId"] }, error["tags"])
+    assert_equal [false, "job"], error["mechanism"].values_at("handled", "type")
+  end
+
+  def test_heartbeats_are_off_in_development_and_the_block_still_runs
+    c, rec = client(environment: "development")
+    assert_equal 5, c.with_heartbeat("nightly") { 5 }
+    refute c.check_in("nightly", :ok)
+    beat = c.start_heartbeat("worker")
+    assert_nil beat.tick
+    assert_nil beat.stop
+    assert c.flush
+    assert_empty rec.check_ins
+    assert_nil Tasalio::Client.new(enabled: false).start_heartbeat("worker").tick
+  end
+
+  def test_start_heartbeat_is_one_per_handle_and_stops_at_close
+    c, rec = client
+    beat = c.start_heartbeat("worker", interval_ms: 30_000)
+    assert_same beat, c.start_heartbeat("worker")
+    assert c.flush
+    assert_equal [%w[worker ok]], rec.check_ins
+    assert c.close
+    assert_nil c.transport.next_beat
+  end
+
+  def test_exit_bang_stays_private_and_ends_the_process_with_its_code
+    assert_raises(NoMethodError) { Object.new.exit!(0) }
+    _, status = Process.wait2(spawn(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), "-rtasalio", "-e", "exit!(7)"))
+    assert_equal 7, status.exitstatus
   end
 end

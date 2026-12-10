@@ -32,9 +32,12 @@ jobs:
           bundler-cache: true
       - name: Unit, spec fixtures, Rails, Sidekiq, OpenTelemetry, fault injection, fork and exit
         run: bundle exec rake
-      - name: Overhead
+      - uses: actions/checkout@v5
+        if: github.event_name == 'pull_request' && matrix.ruby == '4.0' && matrix.rails == '8.1'
+        with: { ref: "${{ github.base_ref }}", path: .base }
+      - name: Overhead; on a pull request, counters within 10% of the base branch and timings within twice
         if: matrix.ruby == '4.0' && matrix.rails == '8.1'
-        run: bundle exec ruby -Ilib bench/overhead.rb
+        run: bundle exec ruby bench/overhead.rb ${{ github.event_name == 'pull_request' && '--base .base' || '' }}
 
   windows:
     name: Windows, Ruby 3.4

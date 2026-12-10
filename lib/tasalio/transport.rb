@@ -516,6 +516,7 @@ module Tasalio
     # wait is what the server asked for, which a flush keeps to; ours is the least we wait before trying by ourselves.
     def retry_later(chunk, wait, ours = 0)
       t = now
+      pause = backoff(chunk.first.attempts + 1) # one wait for the chunk: its records go again together
       chunk.each do |i|
         i.attempts += 1
         if i.attempts >= MAX_ATTEMPTS
@@ -523,7 +524,7 @@ module Tasalio
           count("send_error", i.category)
         else
           i.floor_at = t + (wait || 0)
-          i.next_at = t + [wait || 0, backoff(i.attempts), ours].max
+          i.next_at = t + [wait || 0, pause, ours].max
         end
       end
       @client.debug("#{chunk.size} #{chunk.first&.category} record(s) will be retried, attempt #{chunk.first&.attempts}")

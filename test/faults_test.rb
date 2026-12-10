@@ -8,6 +8,7 @@ require "rbconfig"
 class FaultsTest < Minitest::Test
   class Stub
     attr_reader :port, :connections
+    attr_writer :mode
 
     def ended = @ended.size
 
@@ -48,6 +49,8 @@ class FaultsTest < Minitest::Test
     def serve(s)
       return s.setsockopt(Socket::SOL_SOCKET, Socket::SO_LINGER, [1, 0].pack("ii")) if @mode == :reset
 
+      sleep(2) if @mode == :slow_accept
+
       served = 0
       loop do
         head = +""
@@ -73,7 +76,10 @@ class FaultsTest < Minitest::Test
 
     def answer(s, path)
       case @mode
-      when :ok then reply(s, path.start_with?("/v1/batch", "/v1/errors") ? 202 : 200)
+      when :ok, :slow_accept then reply(s, path.start_with?("/v1/batch", "/v1/errors") ? 202 : 200)
+      when :stall
+        s.write("HTTP/1.1 202 X\r\nContent-Type: application/json\r\nContent-Length: 1024\r\n\r\n")
+        sleep(2)
       when :slow then sleep(10) && reply(s, 200)
       when :garbage then s.write("\x00\xFFnot http at all\r\n\r\n".b)
       when 429 then reply(s, 429, "Retry-After: 60\r\n")
@@ -131,6 +137,33 @@ class FaultsTest < Minitest::Test
       t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       refute client.close
       assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - t, :<, 2.0, "close is bounded"
+    ensure
+      stub&.close
+    end
+  end
+
+  # The rows of responses.json that a fault of the mock ingest plays: nothing was stored, so the record is kept and
+  # goes again. A kept-alive connection the ingest closed is the one case retried at once, inside the same request.
+  FAULTS = { "hang" => :slow, "drip" => :drip, "headers-then-stall" => :stall, "reset" => :reset, "garbage" => :garbage,
+             "slow-accept" => :slow_accept, "close-idle-sockets" => :stale }.freeze
+  JSON.parse(File.read(File.expand_path("../spec/fixtures/responses.json", __dir__)))["cases"].select { |c| c["fault"] }.each do |c|
+    define_method("test_fault: #{c["name"]}") do
+      stub = Stub.new(FAULTS.fetch(c["fault"]))
+      client = Tasalio::Client.new(key: "tsl_sk_test", host: stub.url, flush_interval_ms: 60_000, request_timeout_ms: 300,
+                                   logger: Logger.new(nil))
+      client.instance_variable_get(:@config).join(2)
+      client.track("kept")
+      assert_equal "retry", c["action"]
+      if c["wait"] == 0
+        assert client.flush, "retried at once on a new connection"
+        assert_operator stub.connections, :>=, 2
+      else
+        refute client.flush(600), "nothing was stored"
+        stub.mode = :ok
+        assert client.flush(3000), "the record was kept and goes again"
+      end
+      names = stub.seen.select { |p, _| p == "/v1/batch" }.flat_map { |_, b| JSON.parse(b)["batch"] }.map { |e| e["name"] }
+      assert_equal ["kept"], names.uniq, "the same record, sent again after the fault"
     ensure
       stub&.close
     end
@@ -230,6 +263,57 @@ class FaultsTest < Minitest::Test
     assert_operator took - base, :<, 1.5, "exit waits at most shutdown_timeout_ms"
   ensure
     stub&.close
+  end
+
+  BOOT = 'require "tasalio"; Tasalio.init(key: "tsl_sk_test", host: ARGV[0], flush_interval_ms: 60_000, %s); Tasalio.client.instance_variable_get(:@config).join; '
+
+  def test_handle_signals_false_leaves_the_queue_unsent_on_a_signal
+    stub = Stub.new(:ok)
+    ruby(format(BOOT, "handle_signals: false") + 'Tasalio.capture_message("unsent"); Process.kill("TERM", Process.pid); sleep 5', stub.url)
+    ruby(format(BOOT, "handle_signals: true") + 'Tasalio.capture_message("sent"); Process.kill("INT", Process.pid); sleep 5', stub.url)
+    assert_equal ["sent"], stub.messages
+  ensure
+    stub&.close
+  end
+
+  # Section 11: a run still open when the process exits fails, exit! sends its code, a signal is a fail with none.
+  def test_a_heartbeat_run_the_process_ends_is_closed_on_the_way_out
+    stub = Stub.new(:ok)
+    ruby(format(BOOT, "debug: false") + 'Thread.new { Tasalio.with_heartbeat("open-run") { sleep } }; sleep 0.2', stub.url)
+    ruby(format(BOOT, "debug: false") + 'Tasalio.with_heartbeat("hard-exit") { exit!(9) }', stub.url)
+    ruby(format(BOOT, "debug: false") + 'Tasalio.with_heartbeat("killed") { Process.kill("TERM", Process.pid); sleep 5 }', stub.url)
+    sent = stub.seen.select { |p, _| p == "/v1/check-ins" }.map { |_, b| JSON.parse(b).values_at("handle", "status", "exitCode") }
+    assert_equal [["open-run", "start", nil], ["open-run", "fail", nil], ["hard-exit", "start", nil], ["hard-exit", "fail", 9],
+                  ["killed", "start", nil], ["killed", "fail", nil]], sent
+  ensure
+    stub&.close
+  end
+
+  # Section 16.3: the child gets its own lock and no heartbeats; the child of a closed client stays closed.
+  if Process.respond_to?(:fork)
+    def test_a_forked_child_starts_clean_and_a_closed_client_stays_closed
+      stub = Stub.new(:ok)
+      client = Tasalio::Client.new(key: "tsl_sk_test", host: stub.url, flush_interval_ms: 60_000)
+      closed = Tasalio::Client.new(key: "tsl_sk_test", host: stub.url, flush_interval_ms: 60_000)
+      closed.close
+      client.start_heartbeat("parent-worker")
+      held = client.instance_variable_get(:@lock)
+      held.lock
+      pid = fork do
+        [client, closed].each(&:after_fork)
+        ok = client.transport.next_beat.nil? && !client.capture_message("from the child").empty? && client.flush(3000) &&
+             closed.capture_message("from a closed client").empty? && !closed.flush
+        exit!(ok ? 0 : 1)
+      end
+      held.unlock
+      Process.wait(pid)
+      assert $?.success?
+      refute_nil client.transport.next_beat, "the parent keeps its own"
+      assert client.close
+      assert_equal ["from the child"], stub.messages
+    ensure
+      stub&.close
+    end
   end
 
   def test_concurrent_init_builds_one_client

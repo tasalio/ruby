@@ -1068,9 +1068,9 @@ module Tasalio
           Array(exception["stack"]).each do |frame|
             next unless Hash === frame
 
-            frame["context_line"] = redact.clip(frame["context_line"], 256) if String === frame["context_line"]
+            frame["context_line"] = redact.line(frame["context_line"]) if String === frame["context_line"]
             %w[pre_context post_context].each do |k|
-              frame[k] = frame[k].map { |line| String === line ? redact.clip(line, 256) : line } if Array === frame[k]
+              frame[k] = frame[k].map { |line| String === line ? redact.line(line) : line } if Array === frame[k]
             end
           end
         end
@@ -1084,9 +1084,8 @@ module Tasalio
       t = Clock.now
       max = @options[:max_errors_per_minute]
       @lock.synchronize do
-        @dedupe.delete_if { |_, started| t - started > DEDUPE_WINDOW } if @dedupe.size > 100
-        started = @dedupe[shape]
-        next :deduplicated if started && t - started < DEDUPE_WINDOW
+        @dedupe.shift while (oldest = @dedupe.first) && t - oldest[1] > DEDUPE_WINDOW # kept in the order they came
+        next :deduplicated if @dedupe.key?(shape)
 
         if max.positive?
           since, sent = @shapes.delete(text) || [t, 0]
@@ -1141,7 +1140,10 @@ module Tasalio
       else
         return attribute
       end
-      { "key" => Normalize.text(key, 255), "value" => { "stringValue" => text } }
+      kept = Normalize.text(key, 255)
+      return attribute if kept.equal?(key) && value.size == 1 && text.equal?(value["stringValue"]) # nothing had to go
+
+      { "key" => kept, "value" => { "stringValue" => text } }
     end
 
     def open_run(handle, opts)
