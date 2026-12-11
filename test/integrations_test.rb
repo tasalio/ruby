@@ -56,6 +56,13 @@ class IntegrationsTest < Minitest::Test
     assert_equal ["u-5", "job", false], [e["user_id"], e.dig("mechanism", "type"), e.dig("mechanism", "handled")]
   end
 
+  def test_what_sidekiq_rescues_outside_a_job_is_reported
+    Tasalio::Sidekiq::ERROR_HANDLER.call(RuntimeError.new("fetch broke"), { context: "Fetcher" }, nil)
+    assert Tasalio.flush
+    e = RECORDER.errors.find { |x| x.dig("exceptions", 0, "value") == "fetch broke" }
+    assert_equal "Fetcher", e.dig("tags", "sidekiq.context")
+  end
+
   def test_sidekiq_cron_runs_send_heartbeats
     job = { "class" => "IntegrationsTest::HardWorker", "args" => [] }
     Tasalio.scheduled("Nightly Sync (EU)", "every day at 3am") { Tasalio::Sidekiq::ClientMiddleware.new.call(HardWorker, job, "default", nil) { nil } }

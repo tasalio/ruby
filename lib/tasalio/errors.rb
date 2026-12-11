@@ -1,27 +1,24 @@
 # frozen_string_literal: true
 
+require "rbconfig"
+
 module Tasalio
   # Ruby exceptions to the /v1/errors shape: the cause chain thrown first, each stack crash last.
   module Errors
     MAX_EXCEPTIONS = 5
     MAX_FRAMES = 50
     SDK_DIR = File.expand_path("..", __dir__)
+    RUBY_DIR = "#{RbConfig::CONFIG["rubylibprefix"]}/"
     LINE = /\A(.+?):(\d+)(?::in [`'](.*)')?\z/
 
     module_function
 
     def chain(exception, root, lines)
       files = {}
-      out = []
-      seen = {}
-      e = exception
-      while e && out.size < MAX_EXCEPTIONS && !seen[e.object_id]
-        seen[e.object_id] = true
-        out << { "type" => Normalize.text(Normalize.type_name(e), 256), "value" => message(e, 8192 + Redact::SLACK),
-                 "stack" => frames(e.backtrace_locations || e.backtrace, root, files, lines) }
-        e = e.cause
+      causes(exception).map do |e|
+        { "type" => Normalize.text(Normalize.type_name(e), 256), "value" => message(e, 8192 + Redact::SLACK),
+          "stack" => frames(e.backtrace_locations || e.backtrace, root, files, lines) }
       end
-      out
     end
 
     def causes(exception)
@@ -57,9 +54,10 @@ module Tasalio
       else
         path, line, label = (location.absolute_path || location.path).to_s, location.lineno, location.label
       end
-      local = path.start_with?(root) || !(File.absolute_path?(path) || path.start_with?("<", "(")) # config.ru, app.rb
-      in_app = local && !path.match?(%r{(\A|/)(gems|vendor/bundle)/}) && !path.start_with?(SDK_DIR)
-      frame = { "file" => Normalize.text(in_app ? path.delete_prefix(root).delete_prefix("/") : path, 512),
+      dir = root.end_with?("/") ? root : "#{root}/"
+      local = path.start_with?(dir) || !(File.absolute_path?(path) || path.start_with?("<", "(")) # config.ru, app.rb
+      in_app = local && !path.match?(%r{(\A|/)(gems|vendor/bundle)/}) && !path.start_with?(SDK_DIR, RUBY_DIR)
+      frame = { "file" => Normalize.text(in_app ? path.delete_prefix(dir) : path, 512),
                 "line" => line, "function" => Normalize.text(label, 512), "in_app" => in_app }
       add_context(frame, path, line, files, lines) if in_app && lines.positive?
       frame.compact

@@ -32,6 +32,13 @@ module Tasalio
       end
     end
 
+    # What Sidekiq rescues outside our middleware: a fetch, a middleware ahead of ours, its own threads. A job's error
+    # is already captured, and so is not sent twice.
+    ERROR_HANDLER = lambda do |error, context = {}, *|
+      Tasalio.client&.capture_exception(error, "mechanism" => { "type" => "job", "handled" => false },
+                                               "tags" => { "sidekiq.context" => (context[:context] if Hash === context) }.compact)
+    end
+
     # sidekiq-cron 1.x calls enque!, 2.x enqueue!. Each run checks in under the job's name, with its cron line.
     module CronJob
       def enque!(...) = Tasalio.scheduled(name, cron) { super }
@@ -45,6 +52,7 @@ module Tasalio
       ::Sidekiq.configure_server do |config|
         config.client_middleware { |chain| chain.add ClientMiddleware }
         config.server_middleware { |chain| chain.add ServerMiddleware }
+        config.error_handlers << ERROR_HANDLER
       end
       ::Sidekiq.configure_client { |config| config.client_middleware { |chain| chain.add ClientMiddleware } }
       ::Sidekiq::Cron::Job.prepend(CronJob) if Tasalio.integration?("sidekiq_cron") && defined?(::Sidekiq::Cron::Job)

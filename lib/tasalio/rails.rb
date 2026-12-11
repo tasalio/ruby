@@ -9,7 +9,8 @@ module Tasalio
       def report(error, handled:, severity:, context:, source: nil)
         client = Tasalio.client
         return unless client&.active?
-        return if (handled && source.to_s.end_with?("cache_store.active_support")) || client.noise?(error)
+        return if handled && source.to_s.end_with?("cache_store.active_support")
+        return if source == "application.action_dispatch" && client.noise?(error)
 
         # Sidekiq's retrier re-raises a job's error as Handled, which its executor reports: the job hook already has it.
         if defined?(::Sidekiq::JobRetry::Handled) && error.is_a?(::Sidekiq::JobRetry::Handled)
@@ -87,8 +88,10 @@ module Tasalio
 
       module_function
 
-      # The subscribers, so a test can remove them.
+      # The subscribers, so a test can remove them. None when nothing would become a span: each costs every event.
       def subscribe(client)
+        return [] unless client.traced?
+
         subscribers = [on(client, "sql.active_record") do |e|
           p = e.payload
           next if p[:name] == "SCHEMA" || p[:cached]
@@ -134,8 +137,11 @@ module Tasalio
       client.redact.add(filters(::Rails.application.config.filter_parameters))
       ActiveSupport.on_load(:active_job) { prepend Tasalio::Rails::ActiveJob } if Tasalio.integration?("active_job")
       ActiveSupport.on_load(:action_cable_channel) { prepend Tasalio::Rails::CableChannel } if Tasalio.integration?("action_cable")
-      if Tasalio.integration?("solid_queue")
-        ActiveSupport.on_load(:solid_queue_record) { SolidQueue::RecurringTask.prepend(Tasalio::Rails::SolidQueueTask) }
+      if Tasalio.integration?("solid_queue") && defined?(::SolidQueue::RecurringTask)
+        # The app is loaded by now, so the task autoloads as any constant; a code reload brings a new class.
+        task = -> { ::SolidQueue::RecurringTask.prepend(Tasalio::Rails::SolidQueueTask) }
+        task.call
+        ::Rails.application.reloader.to_prepare(&task)
       end
       Notifications.subscribe(client) if Tasalio.integration?("notifications")
       if Tasalio.integration?("rails_logger")

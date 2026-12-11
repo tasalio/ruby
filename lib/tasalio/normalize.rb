@@ -184,7 +184,7 @@ module Tasalio
     def id(value)
       s = case value
           when Integer then value.to_s
-          when String then value.strip
+          when String then (value.encoding == Encoding::UTF_8 ? value : utf8(value)).strip
           end
       return nil if s.nil? || s.empty? || s.bytesize > 255 || !s.valid_encoding? || BLOCKED_IDS.include?(s.downcase)
 

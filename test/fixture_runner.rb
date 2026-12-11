@@ -435,7 +435,7 @@ module FixtureRunner
       when "withHeartbeat" then client.with_heartbeat(*args) { run_steps(nested || []) }
       when "request" then request(client, args[0] || {}, nested)
       when "requestThatThrows" then request_that_throws(client, args[0])
-      when "hostFetch" then host_fetch(args[0])
+      when "hostFetch" then host_fetch(args[0], args[1])
       when "query" then query(client, args[0])
       when "advance" then advance(client, args[0])
       when "scheduledJob" then scheduled_job(*args.first(2), nested)
@@ -454,7 +454,7 @@ module FixtureRunner
         return client.close(*args) unless step["await"] == false
 
         @closing = Thread.new { client.close(*args) }
-        sleep 0.001 until client.closing?
+        sleep 0.001 until client.instance_variable_get(:@state) == :closed
         nil
       when "awaitClose" then @closing.value
       when "scope"
@@ -537,9 +537,11 @@ module FixtureRunner
       nil
     end
 
-    def host_fetch(url)
+    def host_fetch(url, headers)
       uri = URI(url)
-      Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == "https") { |http| http.request(Net::HTTP::Get.new(uri)) }
+      req = Net::HTTP::Get.new(uri)
+      (headers || {}).each { |k, v| req[k] = v }
+      Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == "https") { |http| http.request(req) }
       nil
     end
 

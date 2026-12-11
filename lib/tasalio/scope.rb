@@ -18,15 +18,19 @@ module Tasalio
       @breadcrumbs = []
     end
 
+    # The copy ends with this scope: a pool thread that first ran in a request never keeps its identity.
     def fork
       copy = dup
       copy.ended = nil
+      copy.instance_variable_set(:@origin, self)
       copy.instance_variable_set(:@tags, @tags.dup)
       copy.instance_variable_set(:@context, @context.dup)
       copy.instance_variable_set(:@registered, @registered.dup)
       copy.instance_variable_set(:@breadcrumbs, @breadcrumbs.dup)
       copy
     end
+
+    def ended? = !!(ended || @origin&.ended?)
 
     # A unit of work starts from what the process set at startup, never from another actor.
     def fresh

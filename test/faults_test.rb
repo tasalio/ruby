@@ -219,7 +219,7 @@ class FaultsTest < Minitest::Test
     statuses, = run_requests(Tasalio::Middleware.new(APP, client), client)
     assert_equal 33, statuses.count(:raised)
     assert client.close
-    assert_equal ["app broke"], stub.messages, "repeats inside the dedupe window are dropped"
+    assert_equal ["app broke"] * 33, stub.messages, "each anonymous request is an actor of its own"
   ensure
     stub&.close
   end
@@ -272,6 +272,14 @@ class FaultsTest < Minitest::Test
     ruby(format(BOOT, "handle_signals: false") + 'Tasalio.capture_message("unsent"); Process.kill("TERM", Process.pid); sleep 5', stub.url)
     ruby(format(BOOT, "handle_signals: true") + 'Tasalio.capture_message("sent"); Process.kill("INT", Process.pid); sleep 5', stub.url)
     assert_equal ["sent"], stub.messages
+  ensure
+    stub&.close
+  end
+
+  def test_exit_bang_flushes_the_queue
+    stub = Stub.new(:ok)
+    ruby(format(BOOT, "debug: false") + 'Tasalio.capture_message("before exit!"); exit!(0)', stub.url)
+    assert_equal ["before exit!"], stub.messages
   ensure
     stub&.close
   end

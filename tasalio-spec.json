@@ -1,6 +1,6 @@
 {
   "$schema": "https://raw.githubusercontent.com/tasalio/spec/main/schema/tasalio-spec.schema.json",
-  "spec": "1.5.1",
+  "spec": "1.6.0",
   "lib": "tasalio-ruby",
   "runtimes": [
     "server"
@@ -11,7 +11,8 @@
     "otlp",
     "heartbeats",
     "config",
-    "scheduler"
+    "scheduler",
+    "propagation"
   ],
   "skipped": {
     "a framework proxy is sent as its type name": "Ruby's frameworks have no context-local proxy object to send",

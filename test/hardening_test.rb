@@ -677,4 +677,159 @@ class HardeningTest < Minitest::Test
     _, status = Process.wait2(spawn(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), "-rtasalio", "-e", "exit!(7)"))
     assert_equal 7, status.exitstatus
   end
+
+  def test_a_pool_thread_that_ran_in_a_request_loses_it_when_the_request_ends
+    c, = client
+    ready = Queue.new
+    go = Queue.new
+    worker = nil
+    app = lambda do |_|
+      c.set_user("req-user")
+      worker = Thread.new do
+        c.scope # a copy of the request's scope, whose own copy the inner thread then takes
+        inner = Thread.new do
+          ready << c.scope.user_id
+          go.pop
+          [c.scope.user_id, c.send(:current_span)]
+        end
+        inner.value
+      end
+      ready.pop
+      [200, {}, ["ok"]]
+    end
+    Tasalio::Middleware.new(app, c).call("REQUEST_METHOD" => "GET", "PATH_INFO" => "/")
+    go << 1
+    assert_equal [nil, nil], worker.value
+  end
+
+  def test_an_error_rack_shows_as_a_500_page_is_reported
+    c, rec = client
+    error = RuntimeError.new("shown by rails")
+    app = lambda do |env|
+      env["action_dispatch.exception"] = error
+      [500, {}, ["oops"]]
+    end
+    Tasalio::Middleware.new(app, c).call("REQUEST_METHOD" => "GET", "PATH_INFO" => "/")
+    assert c.flush
+    assert_equal ["shown by rails"], rec.errors.map { |e| e.dig("exceptions", 0, "value") }
+  end
+
+  def test_the_apps_error_goes_through_when_capturing_it_fails
+    c, = client(logger: ::Logger.new(nil))
+    c.define_singleton_method(:build) { |*| raise "sdk bug" }
+    error = RuntimeError.new("the app's")
+    assert_same error, assert_raises(RuntimeError) { Tasalio::Middleware.new(->(_) { raise error }, c).call("REQUEST_METHOD" => "GET") }
+    assert_same error, assert_raises(RuntimeError) { c.job("J", "test", "q", nil) { raise error } }
+  end
+
+  def test_nothing_new_is_taken_after_ingest_refuses_the_key
+    calls = 0
+    refuse = lambda do |_m, url, *|
+      next [200, {}, "{}"] if url.end_with?("/v1/config")
+
+      calls += 1
+      [401, { "content-type" => "application/json" }, '{"error":"invalid_api_key"}']
+    end
+    c, = client(transport: refuse, logger: ::Logger.new(nil))
+    c.track("first")
+    refute c.flush
+    refute c.active?
+    c.track("second")
+    c.capture_message("third")
+    c.flush
+    assert_equal 1, calls
+  end
+
+  def test_an_environment_value_with_invalid_bytes_leaves_the_others_filtered
+    keep = ENV.to_h
+    ENV.update("BROKEN_TOKEN" => "\xFF\xFE not utf-8 at all", "BILLING_API_KEY" => "bk-0000-1111-2222")
+    c, rec = client
+    c.track("configured", note: "key bk-0000-1111-2222")
+    assert c.flush
+    assert_equal "key [Filtered]", items(rec, "/v1/batch", "batch").first.dig("payload", "note")
+  ensure
+    ENV.replace(keep)
+  end
+
+  def test_what_before_track_adds_to_the_context_is_redacted
+    c, rec = client(before_track: ->(e) { e.merge("context" => e["context"].merge("note" => "paid with xyz_sk_4eC39HqLyjWDarjtT1zdp7dc")) })
+    c.track("paid")
+    assert c.flush
+    assert_equal "paid with [Filtered]", items(rec, "/v1/batch", "batch").first.dig("context", "note")
+  end
+
+  def test_a_binary_id_is_read_as_utf8_or_refused_and_the_record_still_goes
+    c, rec = client(logger: ::Logger.new(nil))
+    c.with_scope do
+      c.set_user("caf\xC3\xA9".b)
+      c.track("valid")
+      c.set_user(nil)
+      c.set_user("\xFF\xFE".b)
+      c.track("invalid")
+    end
+    assert c.flush
+    assert_equal [%w[valid café], ["invalid", nil]], items(rec, "/v1/batch", "batch").map { |e| e.values_at("name", "user_id") }
+  end
+
+  def test_in_app_is_the_root_directory_and_never_a_sibling_or_ruby_itself
+    in_app = ->(path, root) { Tasalio::Errors.frame("#{path}:1:in 'x'", root, {}, 0)["in_app"] }
+    assert in_app.call("/srv/app/lib/a.rb", "/srv/app")
+    refute in_app.call("/srv/app_old/lib/a.rb", "/srv/app")
+    assert in_app.call("/app/a.rb", "/")
+    refute in_app.call("#{RbConfig::CONFIG["rubylibprefix"]}/3.4.0/set.rb", "/")
+  end
+
+  def test_client_monitor_is_with_heartbeat
+    c, rec = client
+    assert_equal 3, c.monitor("nightly") { 3 }
+    assert c.flush
+    assert_equal [%w[nightly start], %w[nightly ok]], rec.check_ins
+  end
+
+  def test_drops_counted_from_many_threads_are_all_reported
+    c, = client
+    8.times.map { Thread.new { 5000.times { c.transport.count("invalid", :event) } } }.each(&:join)
+    assert_equal({ %w[invalid event] => 40_000 }, c.transport.instance_variable_get(:@reports))
+  end
+
+  def test_records_out_of_attempts_leave_the_queue_together
+    failing = ->(_m, url, *) { url.end_with?("/v1/config") ? [200, {}, "{}"] : [500, {}, "{}"] }
+    c, = client(transport: failing, logger: ::Logger.new(nil), flush_at: 20_000)
+    10_000.times { |i| c.track("e#{i}") }
+    waiting, spent = c.transport.instance_variable_get(:@queues)[:event].partition.with_index { |_, n| n < 1000 }
+    waiting.each { |i| i.floor_at = i.next_at = Float::INFINITY }
+    spent.each { |i| i.attempts = Tasalio::Transport::MAX_ATTEMPTS - 1 }
+    t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    c.flush(5000)
+    assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - t, :<, 0.25, "one pass over the queue, not one per record"
+    assert_equal 9000, c.transport.instance_variable_get(:@reports)[%w[send_error event]]
+  end
+
+  def test_a_later_config_that_lifts_a_restriction_gives_back_the_codes_values
+    clock = Struct.new(:now) { def sleep(s) = self.now += s }.new(0.0)
+    configs = [{ "services" => { "events" => false }, "event_sample_rate" => 0.1 }, { "event_sample_rate" => 0.9 }, {}]
+    rec = Recorder.new
+    transport = lambda do |m, url, h, body, t|
+      next [200, { "cache-control" => "max-age=120" }, JSON.generate(configs.shift || {})] if url.end_with?("/v1/config")
+
+      rec.call(m, url, h, body, t)
+    end
+    c = Tasalio::Client.new(key: "tsl_sk_test", host: "https://ingest.test", transport: transport, clock: clock, event_sample_rate: 0.5)
+    rates = 3.times.map do
+      c.instance_variable_get(:@config).join
+      rate = c.options.values_at(:events, :event_sample_rate)
+      clock.now += 120
+      c.active?
+      rate
+    end
+    assert_equal [[false, 0.1], [true, 0.5], [true, 0.5]], rates
+  end
+
+  def test_repeated_baggage_and_cookie_headers_are_joined
+    c, = client
+    devices = [{ headers: { "baggage" => ["vendor=1", "tasalio.device_id=d%201"] } },
+               { headers: { "cookie" => ["a=1", "tsl_did=d-2"] } },
+               { "HTTP_COOKIE" => "theme=dark, tsl_did=d-3" }].map { |r| c.scope_from_request(r).device_id }
+    assert_equal ["d 1", "d-2", "d-3"], devices
+  end
 end

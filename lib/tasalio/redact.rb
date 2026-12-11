@@ -14,7 +14,7 @@ module Tasalio
     # name, RE2 source, flags, replacement, check
     PATTERNS = [
       ["pem_private_key", %q{-----BEGIN[A-Z ]*PRIVATE KEY-----(?:[\s\S]*?-----END[A-Z ]*PRIVATE KEY-----|[\s\S]*$)}, "", "[Filtered]", nil],
-      ["url_userinfo", %q{([A-Za-z][A-Za-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@}, "", "$1[Filtered]@", nil],
+      ["url_userinfo", %q{([A-Za-z][A-Za-z0-9+.-]*://)[^/\s:@]*:[^/\s?#]*@}, "", "$1[Filtered]@", nil],
       ["query_secret", %q{([?&#;][^=&#\s]*(?:token|passw|pwd|secret|api[_-]?key|access[_-]?key|signature|credential|auth)[^=&#\s]*=|[?&#;](?:sig|key|code)=)[^&#\s"'<>]+}, "i", "$1[Filtered]", nil],
       ["assigned_secret", %q<([A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|api[_-]?key|token|private[_-]?key|credential)[A-Za-z0-9_.-]*["']?[ \t]*[:=][ \t]*["']?)([^\s"',;&{}\[][^\s"',;&{}]{3,})>, "i", "$1[Filtered]", nil],
       ["jwt", %q<\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{2,}(?:\.[A-Za-z0-9_-]*)?>, "", "[Filtered]", nil],
@@ -25,7 +25,7 @@ module Tasalio
     ].freeze
     LUHN_DOUBLED = [0, 2, 4, 6, 8, 1, 3, 5, 7, 9].freeze
     CHECKS = {
-      "credential" => ->(m) { m[2].match?(%r{[0-9._~+/=-]}) },
+      "credential" => ->(m) { m[2].match?(%r{[0-9._~+/=-]}) || (m[2].match?(/\A.+[A-Z]/) && m[2].match?(/[a-z]/)) },
       "luhn" => lambda do |m|
         next false if m.pre_match.match?(/[0-9]\.\z/) || m.post_match.match?(/\A\.[0-9]/)
 

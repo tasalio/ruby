@@ -30,6 +30,22 @@ class TablesTest < Minitest::Test
     end
   end
 
+  def test_a_401_or_403_without_ingests_envelope_is_a_network_failure
+    [401, 403].each do |status|
+      d = Tasalio::Transport.decide("/v1/errors", status, { "content-type" => "text/plain" }, nil)
+      assert_equal [:retry, true], d.values_at(:action, :network)
+    end
+  end
+
+  def test_an_otlp_403_holds_logs_and_spans_for_an_hour
+    d = Tasalio::Transport.decide("/v1/traces", 403, {}, nil)
+    assert_equal [:hold, 3600, %w[log span]], d.values_at(:action, :wait, :categories)
+  end
+
+  def test_spec_is_the_vendored_spec_version
+    assert_equal File.read(File.expand_path("../spec/VERSION", __dir__)).strip, Tasalio::SPEC
+  end
+
   # The server's contracts, held as literals in the SDK: a spec sync that changes one fails here.
   def test_the_redaction_contracts_are_the_sdks_own
     patterns = self.class.contract("redact-patterns")

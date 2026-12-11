@@ -56,15 +56,21 @@ module Tasalio
       return { action: :shutdown, code: "redirect" } if (300..399).cover?(status) # whatever its body: most redirects carry a page
       return { action: :retry, wait: NETWORK_WAIT, network: true, code: "html" } if h["content-type"].to_s.downcase.start_with?("text/html")
 
-      code = (Hash === body && (body["error"] || body["message"])).to_s
+      code = (Hash === body ? body["error"] || body["message"] : nil).to_s
       otlp = !GOVERNS.key?(endpoint)
       asked = retry_after(h["retry-after"], now)
       after = asked && [asked, HOUR].min
       case status
       when 200..299 then { action: :drop, code: "ok" }
       when 400 then code.match?(/gzip/i) ? { action: :degrade, degrade: :disable_gzip, code: code } : { action: :drop, invalid: true, code: code }
-      when 401 then { action: :shutdown, code: code }
-      when 403 then otlp ? { action: :drop, invalid: true, code: code } : { action: :shutdown, code: code }
+      when 401, 403
+        if otlp
+          status == 401 ? { action: :shutdown, code: code } : { action: :hold, wait: HOUR, categories: %w[log span], code: code }
+        elsif code.empty? # not ingest's envelope: a proxy's refusal says nothing of the key
+          { action: :retry, wait: NETWORK_WAIT, network: true, code: "http_#{status}" }
+        else
+          { action: :shutdown, code: code }
+        end
       when 413 then { action: :split, code: code }
       when 429
         return { action: :retry, wait: after, code: code } if otlp
@@ -126,6 +132,7 @@ module Tasalio
       @batch = [@opts[:max_batch_size], 1].max
       @strikes = Hash.new(0)
       @reports = Hash.new(0)
+      @counts = Mutex.new # any thread counts a drop, under @lock or not
       @overhead = Hash.new(0)
       @beats = {} # a forked child does not inherit its parent's heartbeats
       @lock = Mutex.new
@@ -170,13 +177,9 @@ module Tasalio
     end
 
     def count(reason, category, quantity = 1)
-      @reports[[reason, category.to_s]] += quantity if CATEGORIES.include?(category.to_s)
+      @counts.synchronize { @reports[[reason, category.to_s]] += quantity } if CATEGORIES.include?(category.to_s)
       @client.debug("dropped #{quantity} #{category} (#{reason})")
       true
-    end
-
-    def measure(name, value)
-      @overhead[name] += value
     end
 
     def kick
@@ -419,8 +422,8 @@ module Tasalio
       return nil if now >= @deadline # a 413 split or a retry never runs past the flush's budget
 
       governed = GOVERNS.key?(endpoint)
-      report = governed ? @reports.dup : {}
-      overhead = governed ? @overhead.slice("init_ms", "queue_high_water", "requests", "bytes_raw", "bytes_sent") : {}
+      report = governed ? @counts.synchronize { @reports.dup } : {}
+      overhead = governed ? @overhead.slice("queue_high_water", "requests", "bytes_raw", "bytes_sent") : {}
       json = body_for(endpoint, chunk, report, overhead)
       return split(endpoint, chunk) if json.bytesize > MAX_BYTES
 
@@ -436,7 +439,6 @@ module Tasalio
         if (200..299).cover?(status)
           commit(report)
           overhead.each { |k, v| k == "queue_high_water" ? @overhead[k] = @size : @overhead[k] -= v }
-          @overhead.delete("init_ms")
         end
         resolve(chunk)
         if d[:invalid]
@@ -458,7 +460,7 @@ module Tasalio
         d[:categories].each do |cat|
           @strikes[cat] += 1
           @holds[cat] = now + (d[:wait] || backoff(@strikes[cat]))
-          @client.debug("holding #{cat} records for #{(@holds[cat] - now).round}s (429 #{d[:code]})")
+          @client.debug("holding #{cat} records for #{(@holds[cat] - now).round}s (#{status} #{d[:code]})")
         end
         @client.say(:warn, "Tasalio's monthly cap is reached; sending resumes when it is raised or resets", :billing) if d[:billing]
         nil
@@ -525,15 +527,11 @@ module Tasalio
     def retry_later(chunk, wait, ours = 0)
       t = now
       pause = backoff(chunk.first.attempts + 1) # one wait for the chunk: its records go again together
-      chunk.each do |i|
-        i.attempts += 1
-        if i.attempts >= MAX_ATTEMPTS
-          resolve([i])
-          count("send_error", i.category)
-        else
-          i.floor_at = t + (wait || 0)
-          i.next_at = t + [wait || 0, pause, ours].max
-        end
+      spent, kept = chunk.partition { |i| (i.attempts += 1) >= MAX_ATTEMPTS }
+      @lock.synchronize { take(spent, "send_error") } unless spent.empty? # at once: one by one is a pass over the queue each
+      kept.each do |i|
+        i.floor_at = t + (wait || 0)
+        i.next_at = t + [wait || 0, pause, ours].max
       end
       @client.debug("#{chunk.size} #{chunk.first&.category} record(s) will be retried, attempt #{chunk.first&.attempts}")
       nil
@@ -633,16 +631,18 @@ module Tasalio
     end
 
     def commit(report)
-      report.each do |k, q|
-        @reports[k] -= q
-        @reports.delete(k) unless @reports[k].positive?
+      @counts.synchronize do
+        report.each do |k, q|
+          @reports[k] -= q
+          @reports.delete(k) unless @reports[k].positive?
+        end
       end
     end
 
     def send_report
-      return if @reports.empty? || held?("event", now)
+      report = @counts.synchronize { @reports.dup }
+      return if report.empty? || held?("event", now)
 
-      report = @reports.dup
       status, = post("/v1/batch", body_for("/v1/batch", [], report), @gzip)
       commit(report) if (200..299).cover?(status)
     end

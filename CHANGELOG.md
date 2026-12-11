@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Behaviour
+
+- Events carry the trace and span of the request or job they were made in, as `trace_id` and `span_id`.
+- Outgoing requests: a `traceparent` the app set is kept; a `baggage` the app set keeps its members and gains the `tasalio.*` ones once, percent-encoded; no identity sends no `baggage`. Repeated incoming `baggage` and `cookie` headers are joined.
+- A `403` from `/v1/logs` or `/v1/traces` holds logs and spans for an hour instead of dropping them. A `401` or `403` without ingest's JSON body is a network failure, and after a refusal that stops sending nothing new is taken.
+- `/v1/config` is read again once its `max-age` passes, and a config that lifts a restriction gives back the code's own value.
+- `Basic` credentials of letters only and passwords in URLs with an empty user or an `@` are `[Filtered]`.
+- A thread that first ran in a request, or in a thread started there, drops that request's identity and span once it ends. Anonymous requests are no longer deduplicated as one actor.
+- A 500 raised while handling a not-found is reported; only a request's own 4xx error is skipped, never a job's. Rails' `action_dispatch.exception` is read on a 500. Sidekiq's `error_handlers` report what it rescues outside a job.
+- `exit!` flushes the queue. `client.monitor` is `with_heartbeat`. A binary id is read as UTF-8 or refused, an environment value with invalid bytes no longer turns off literal filtering, `before_track`'s context is filtered, and `in_app` no longer matches a sibling of the app's directory or Ruby's own library.
+- Solid Queue recurring tasks are hooked once the app is loaded, and ActiveSupport notifications are subscribed to only when spans are sent.
+- Implements Tasalio SDK spec 1.6.0.
+
 ## 0.3.1
 
 ### Behaviour

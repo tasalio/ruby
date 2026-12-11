@@ -52,6 +52,7 @@ module Tasalio
     DEDUPE_WINDOW = 2.0
     PLAIN = [String, Symbol, Numeric, TrueClass, FalseClass, NilClass, Hash, Array].freeze
     IDENTITY = %w[user.id session.id device.id].freeze
+    CONFIGURABLE = %i[errors events logs traces error_sample_rate event_sample_rate traces_sample_rate].freeze
 
     # redact filters errors, logs, spans and heartbeat output; event_redact filters event properties and traits
     # (Rails filter_parameters stay out of it).
@@ -88,7 +89,8 @@ module Tasalio
     end
 
     def active?
-      @state == :on
+      refresh_config if @config_at && @transport.now >= @config_at
+      @state == :on && !@remote_off && !@transport.stopped?
     end
 
     # The public API (SPEC section 3). Every entry point is guarded; wrong arguments are logged no-ops.
@@ -141,9 +143,12 @@ module Tasalio
         id, timestamp = stamp(opts)
         event = { "name" => name.to_s, "event_id" => id, "timestamp" => timestamp, "user_id" => user,
                   "device_id" => device, "session_id" => session, "payload" => payload, "context" => context }.compact
+        trace, span = ids(scope)
+        event["trace_id"] = trace if trace
+        event["span_id"] = span if span
         if hooked
           event = hook(:before_track, event, :event) or next
-          event["payload"] = Normalize.copy(Hash === event["payload"] ? event["payload"] : {}, redact: @event_redact) || {}
+          %w[payload context].each { |k| event[k] = Normalize.copy(Hash === event[k] ? event[k] : {}, redact: @event_redact) || {} }
         end
 
         unit = event["user_id"] || event["device_id"]
@@ -296,7 +301,7 @@ module Tasalio
                           "exitCode" => code, "output" => output, "environment" => @options[:environment],
                           "release" => @options[:release], "traceId" => trace, "spanId" => span,
                           "eventId" => (opts["event_id"] if String === opts["event_id"] && UUID.match?(opts["event_id"])),
-                          "monitor" => monitor(opts["monitor"]) }.compact
+                          "monitor" => monitor_config(opts["monitor"]) }.compact
                  { "path" => "/v1/check-ins", "body" => JSON.generate(body), "auth" => true, "id" => handle }
                end
         unless @transport.push(:check_in, data)
@@ -394,10 +399,6 @@ module Tasalio
     end
     alias shutdown close
 
-    def closing?
-      @state == :closed
-    end
-
     # Framework adapters: one request, one job, one outgoing request.
 
     def request(env)
@@ -412,13 +413,13 @@ module Tasalio
       within(scope, span) do
         response = yield
         status = response[0].to_i if Array === response
-        if status >= 500 && (error = env["sinatra.error"] || env["rack.exception"])
-          capture(error, nil, "mechanism" => { "type" => "framework", "handled" => false })
+        if status >= 500 && (error = env["action_dispatch.exception"] || env["sinatra.error"] || env["rack.exception"])
+          guard(:request) { capture(error, nil, "mechanism" => { "type" => "framework", "handled" => false }) }
         end
         response
       rescue Exception => e # rubocop:disable Lint/RescueException
-        unless noise?(e) || e.is_a?(SignalException) || e.is_a?(SystemExit)
-          capture(e, nil, "mechanism" => { "type" => "framework", "handled" => false })
+        unless e.is_a?(SignalException) || e.is_a?(SystemExit)
+          guard(:request) { capture(e, nil, "mechanism" => { "type" => "framework", "handled" => false }) unless noise?(e) }
         end
         raise
       ensure
@@ -453,7 +454,7 @@ module Tasalio
         if quiet
           @seen[e] = true
         elsif !e.is_a?(SignalException) && !e.is_a?(SystemExit)
-          capture(e, nil, "mechanism" => { "type" => "job", "handled" => false })
+          guard(:job) { capture(e, nil, "mechanism" => { "type" => "job", "handled" => false }) }
         end
         raise
       ensure
@@ -488,9 +489,12 @@ module Tasalio
         if target
           scope = current
           trace, span_id = ids(scope)
-          req["traceparent"] = span&.traceparent || "00-#{trace}-#{span_id || SecureRandom.hex(8)}-#{sampled?(scope) ? "01" : "00"}" if trace
-          baggage = { "tasalio.device_id" => scope.device_id, "tasalio.session_id" => scope.session_id }.compact.map { |k, v| "#{k}=#{v}" }
-          req["baggage"] = ([req["baggage"]].compact + baggage).join(",") unless baggage.empty?
+          req["traceparent"] ||= span&.traceparent || "00-#{trace}-#{span_id || SecureRandom.hex(8)}-#{sampled?(scope) ? "01" : "00"}" if trace
+          ours = { "tasalio.device_id" => scope.device_id, "tasalio.session_id" => scope.session_id }.compact
+          unless ours.empty?
+            theirs = req["baggage"].to_s.split(",").map(&:strip).reject { |m| m.empty? || ours.key?(m.split("=", 2).first.strip) }
+            req["baggage"] = (theirs + ours.map { |k, v| "#{k}=#{URI.encode_uri_component(v)}" }).join(",")
+          end
         end
       end
       response = yield
@@ -504,6 +508,10 @@ module Tasalio
       raise
     ensure
       span&.finish
+    end
+
+    def traced?
+      active? && @options[:traces] && @otlp && !@otel
     end
 
     # Whether a notification would become a span: checked before any work on its payload.
@@ -532,11 +540,14 @@ module Tasalio
     def push_span(data)
       return unless active? && @options[:traces] && @otlp
 
-      if (@spans[data["traceId"]] += 1) > MAX_SPANS
+      over = @lock.synchronize do
+        @spans.clear if @spans.size > 10_000 # every trace's count is forgotten at once: a trace still open may then pass MAX_SPANS
+        (@spans[data["traceId"]] += 1) > MAX_SPANS
+      end
+      if over
         @transport.count("queue_overflow", :span)
         return
       end
-      @spans.clear if @spans.size > 10_000 # every trace's count is forgotten at once: a trace still open may then pass MAX_SPANS
       data = hook(:before_send_span, data, :span) or return
       @transport.push(:span, seal(data))
     end
@@ -674,21 +685,21 @@ module Tasalio
       @runs = {}
       @resource = nil
       @transport&.after_fork
+      @config_at ||= @transport&.now # a fetch the parent had under way did not come along
     end
 
     # Process.exit! runs no at_exit hook: open heartbeat runs send its code, and the queue is flushed, here.
     def exiting(status)
-      return if @runs.empty? || @pid != Process.pid
+      return if @pid != Process.pid
 
       finish_runs(status == true ? 0 : status == false ? 1 : status)
       flush
     end
 
-    # What Rails itself answers with a 4xx (rescue_responses) is not an error to report, nor is an error it caused.
+    # A request error Rails itself answers with a 4xx (rescue_responses) is not one to report. Its cause does not
+    # count: a 500 raised while handling a RecordNotFound is still a 500.
     def noise?(exception)
-      return false unless defined?(::ActionDispatch::ExceptionWrapper)
-
-      Errors.causes(exception).any? { |e| ::ActionDispatch::ExceptionWrapper.status_code_for_exception(e.class.name) < 500 }
+      defined?(::ActionDispatch::ExceptionWrapper) && ::ActionDispatch::ExceptionWrapper.new(nil, exception).rescue_response?
     rescue StandardError
       false
     end
@@ -705,7 +716,7 @@ module Tasalio
       end
 
       # What the project switched off is known before the test sends, and no sample rate holds its own signals back.
-      @config.join
+      @config&.join
       @unsampled = true
       capture_message("Tasalio test error from #{@options[:service] || "ruby"}", "error")
       track("tasalio_test")
@@ -744,8 +755,8 @@ module Tasalio
         @otlp = !@options[:key].start_with?("tsl_pk_")
         say(:warn, "a public key (tsl_pk_) sends errors and events only; logs, traces and heartbeats need the secret key (tsl_sk_)", :public_key) unless @otlp
         @transport = Transport.new(self)
-        @config = Thread.new { remote_config }
-        @config.report_on_exception = false
+        @code = @options.slice(*CONFIGURABLE)
+        fetch_config
         :on
       end
     end
@@ -770,12 +781,12 @@ module Tasalio
         names = Redact.new(keys)
         # PWD and OLDPWD match "pwd", and the working directory would filter every path in every stack.
         ENV.each do |name, value|
+          next unless name.valid_encoding? && value.valid_encoding?
+
           values << value if value.bytesize >= 12 && !value.match?(/\A\d+\z/) && !%w[PWD OLDPWD].include?(name) && names.key?(name)
         end
       end
       [Redact.new(keys, values), Redact.new(keys, values)]
-    rescue ArgumentError, EncodingError
-      [Redact.new(keys), Redact.new(keys)]
     end
 
     def pull_request_head(env)
@@ -784,32 +795,42 @@ module Tasalio
       nil
     end
 
+    # Once at start, then again when its max-age (at least a minute) has passed. Each config replaces the last, so
+    # one that lifts a restriction gives back the code's own value, never more (section 22).
+    def fetch_config
+      @config = Thread.new { remote_config }
+      @config.report_on_exception = false
+    end
+
+    # The thread that takes the due time makes the one fetch.
+    def refresh_config
+      fetch_config if @lock.synchronize { @config_at.tap { @config_at = nil } }
+    end
+
     def remote_config
       Thread.current[:tasalio_internal] = true
-      status, _, raw = @transport.request("GET", "/v1/config", { "Authorization" => "Bearer #{@options[:key]}" }, nil)
+      status, headers, raw = @transport.request("GET", "/v1/config", { "Authorization" => "Bearer #{@options[:key]}" }, nil)
+      ttl = [headers.to_h.find { |k, _| k.to_s.casecmp?("cache-control") }&.last.to_s[/max-age=(\d+)/, 1].to_i, 60].max
       return unless status == 200
 
       config = JSON.parse(raw)
       return unless Hash === config
 
       minimum = config["min_sdk_version"]["tasalio-ruby"] if Hash === config["min_sdk_version"]
-      if config["enabled"] == false
-        @state = :inert
-      elsif minimum && Gem::Version.new(minimum.to_s) > Gem::Version.new(VERSION)
-        say(:warn, "this tasalio gem (#{VERSION}) is older than the project allows (#{minimum}); upgrade it. Nothing will be sent.", :min_sdk_version)
-        @state = :inert
+      outdated = minimum && Gem::Version.new(minimum.to_s) > Gem::Version.new(VERSION)
+      say(:warn, "this tasalio gem (#{VERSION}) is older than the project allows (#{minimum}); upgrade it. Nothing will be sent.", :min_sdk_version) if outdated
+      services = Hash === config["services"] ? config["services"] : {}
+      off = %i[errors events logs traces].select { |product| services[product.to_s] == false }
+      rates = %i[error_sample_rate event_sample_rate traces_sample_rate].to_h do |rate|
+        [rate, Numeric === config[rate.to_s] ? [@code[rate], config[rate.to_s]].min : @code[rate]]
       end
-      (Hash === config["services"] ? config["services"] : {}).each do |product, on|
-        next unless on == false && %w[errors events logs traces].include?(product)
-
-        @options[product.to_sym] = false
-        @project_off << product.to_sym
-      end
-      %w[error_sample_rate event_sample_rate traces_sample_rate].each do |rate|
-        @options[rate.to_sym] = [@options[rate.to_sym], config[rate]].min if Numeric === config[rate]
-      end
+      @options.merge!(@code.slice(:errors, :events, :logs, :traces).to_h { |k, v| [k, v && !off.include?(k)] }, rates)
+      @project_off = off
+      @remote_off = config["enabled"] == false || outdated
     rescue StandardError, Timeout::Error => e
       debug("could not read /v1/config: #{e.class}")
+    ensure
+      @config_at = @transport.now + (ttl || 60)
     end
 
     def parse(options, defaults)
@@ -887,12 +908,12 @@ module Tasalio
     end
 
     # Threads and fibers inherit Fiber storage by reference: a child gets its own copy of the scope on first use, and
-    # the root once the request or job that owned it has ended.
+    # the root once the request or job it came from has ended, however many copies down.
     def current
       owner, scope = Fiber[@scope_key]
       return @root unless scope
+      return @root if scope.ended?
       return scope if owner.equal?(Fiber.current)
-      return @root if scope.ended
 
       scope = scope.fork
       Fiber[@scope_key] = [Fiber.current, scope]
@@ -909,7 +930,8 @@ module Tasalio
     end
 
     def current_span
-      Fiber[@span_key]
+      span = Fiber[@span_key]
+      span unless span && Fiber[@scope_key]&.last&.ended?
     end
 
     def guard(name, fallback = nil)
@@ -930,10 +952,6 @@ module Tasalio
     def want?(product)
       say(:warn, "the client is closed; nothing more is sent", :closed) if @state == :closed
       active? && @options[product]
-    end
-
-    def traced?
-      active? && @options[:traces] && @otlp && !@otel
     end
 
     def hash(value)
@@ -1014,7 +1032,7 @@ module Tasalio
       type = exception ? Normalize.text(Normalize.type_name(exception), 256) : "Message"
       value = exception ? Errors.message(exception, 8192 + Redact::SLACK) : Normalize.text(message, 8192 + Redact::SLACK)
       text = "#{type}: #{value}"
-      shape = [text, user, device]
+      shape = [text, user, device, (scope.trace_id unless user || device)] # anonymous actors are told apart by their unit of work
       return drop(:deduplicated, :error) || "" if repeat?(shape) # before any frame is read: a storm costs a lookup
 
       root = Tasalio.root
@@ -1182,7 +1200,7 @@ module Tasalio
     end
 
     # schedule is only ever a cron string: an interval (3600, 1.hour) goes as interval_seconds, a whole number.
-    def monitor(given)
+    def monitor_config(given)
       return nil unless Hash === given
 
       raw = given.transform_keys(&:to_s)
@@ -1306,7 +1324,7 @@ module Tasalio
 
       given = env["headers"] || env[:headers]
       if Hash === given
-        given.to_h { |k, v| [k.to_s.downcase, v] }
+        given.to_h { |k, v| [k.to_s.downcase, Array === v ? v.join(",") : v] }
       else
         { "traceparent" => env["HTTP_TRACEPARENT"], "baggage" => env["HTTP_BAGGAGE"], "cookie" => env["HTTP_COOKIE"] }
       end
@@ -1316,11 +1334,11 @@ module Tasalio
     def adopt(scope, headers)
       parent(scope, headers["traceparent"])
       baggage = String === headers["baggage"] ? headers["baggage"] : ""
-      bag = baggage.split(",").to_h { |pair| pair.strip.split(";").first.to_s.split("=", 2).map { |s| URI.decode_www_form_component(s.to_s.strip) } }
+      bag = baggage.split(",").to_h { |pair| pair.strip.split(";").first.to_s.split("=", 2).map { |s| URI.decode_uri_component(s.to_s.strip) } }
       device = bag["tasalio.device_id"]
       session = bag["tasalio.session_id"]
       if device.nil? && String === headers["cookie"]
-        cookies = headers["cookie"].split(";").to_h { |c| c.strip.split("=", 2) }
+        cookies = headers["cookie"].split(/[;,]/).to_h { |c| c.strip.split("=", 2) }
         device = cookies["tsl_did"]
         session = cookies["tsl_ses"]&.split(".")&.first
       end

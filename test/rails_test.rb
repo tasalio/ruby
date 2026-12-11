@@ -70,9 +70,20 @@ class RailsTest < Minitest::Test
       ActiveRecord::Base.connection.select_value("SELECT 42 WHERE 'secret' = 'secret'")
       ReportJob.perform_later(false)
       raise "boom #{params[:id]}" if params[:id] == "bad"
+      if params[:id] == "gone"
+        begin
+          raise ActiveRecord::RecordNotFound, "no such thing"
+        rescue ActiveRecord::RecordNotFound
+          raise "fallback broke"
+        end
+      end
 
       render plain: "ok"
     end
+  end
+
+  module ::SolidQueue
+    class RecurringTask; end
   end
 
   Tasalio.init(key: "tsl_sk_test", host: "https://ingest.test", transport: RECORDER, flush_interval_ms: 60_000,
@@ -203,6 +214,26 @@ class RailsTest < Minitest::Test
     get("/nowhere")
     assert Tasalio.flush
     assert_empty RECORDER.items("/v1/errors", "errors")
+  end
+
+  def test_a_500_raised_while_handling_a_not_found_is_reported
+    assert_equal 500, get("/things/gone").status
+    assert Tasalio.flush
+    assert_equal ["fallback broke"], RECORDER.items("/v1/errors", "errors").map { |e| e.dig("exceptions", 0, "value") }
+  end
+
+  def test_a_not_found_in_a_job_is_an_error
+    assert_raises(ActiveRecord::RecordNotFound) { Rails.application.executor.wrap(source: "job.test") { raise ActiveRecord::RecordNotFound, "lost row" } }
+    assert Tasalio.flush
+    assert_equal ["lost row"], RECORDER.items("/v1/errors", "errors").map { |e| e.dig("exceptions", 0, "value") }
+  end
+
+  def test_solid_queue_recurring_tasks_are_marked_once_the_app_is_loaded
+    assert_includes SolidQueue::RecurringTask.ancestors, Tasalio::Rails::SolidQueueTask
+  end
+
+  def test_no_notification_subscribers_without_tracing
+    assert_empty Tasalio::Rails::Notifications.subscribe(Tasalio::Client.new(key: "tsl_sk_test", traces: false, transport: RECORDER))
   end
 
   def test_install_generator_writes_the_initializer
