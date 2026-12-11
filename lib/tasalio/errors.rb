@@ -55,7 +55,7 @@ module Tasalio
         path, line, label = (location.absolute_path || location.path).to_s, location.lineno, location.label
       end
       dir = root.end_with?("/") ? root : "#{root}/"
-      local = path.start_with?(dir) || !(File.absolute_path?(path) || path.start_with?("<", "(")) # config.ru, app.rb
+      local = path.start_with?(dir) || !(File.absolute_path?(path) || path.start_with?("/", "<", "(")) # config.ru, app.rb; "/x" has no drive on Windows
       in_app = local && !path.match?(%r{(\A|/)(gems|vendor/bundle)/}) && !path.start_with?(SDK_DIR, RUBY_DIR)
       frame = { "file" => Normalize.text(in_app ? path.delete_prefix(dir) : path, 512),
                 "line" => line, "function" => Normalize.text(label, 512), "in_app" => in_app }
